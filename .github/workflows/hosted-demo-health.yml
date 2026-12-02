@@ -1,0 +1,76 @@
+name: Hosted demo health
+
+# Once a day: is the SQuADDS ML API Space up, does QCap predict correctly, does the QCap demo at /demo load, and do the demo
+# links (the one in the QCap paper and the demo's old address) still lead there? On failure it opens an issue (GitHub emails
+# the repository's watchers) or comments on the open one, and closes it once everything passes again.
+
+on:
+  schedule:
+    - cron: "23 14 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: hosted-demo-health
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Check the API, the demo and the links
+        id: check
+        continue-on-error: true
+        run: python scripts/check_hosted_demo.py failures.md
+
+      - name: Open or update the issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUTCOME: ${{ steps.check.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Hosted QCap demo or ML API is down"
+          num=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+          if [ "$OUTCOME" = "success" ]; then
+            if [ -n "$num" ]; then
+              gh issue comment "$num" --body "All checks pass again ($RUN_URL). Closing."
+              gh issue close "$num"
+            fi
+          else
+            body="$(printf 'The daily check failed (%s):\n\n%s\n\nThe demo runs at /demo of the Space SQuADDS/squadds-ml-inference-api. The usual fixes are a restart in the Space settings or a look at its build and run logs.' "$RUN_URL" "$(cat failures.md)")"
+            if [ -n "$num" ]; then
+              gh issue comment "$num" --body "$body"
+            else
+              gh issue create --title "$title" --body "$body"
+            fi
+          fi
+
+      - name: Warn before GitHub turns this schedule off
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # GitHub disables scheduled workflows in public repositories after 60 days without a commit
+          last=$(gh api "repos/${{ github.repository }}/commits?per_page=1" --jq '.[0].commit.committer.date')
+          age=$(( ( $(date +%s) - $(date -d "$last" +%s) ) / 86400 ))
+          echo "last commit $last ($age days ago)"
+          title="Daily demo health check will stop soon"
+          num=$(gh issue list --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+          if [ "$age" -ge 50 ] && [ -z "$num" ]; then
+            gh issue create --title "$title" --body "The last commit to this repository was $age days ago. GitHub turns off scheduled workflows after 60 days without one, which would stop the daily check of the hosted QCap demo. Any commit (or re-enabling the workflow in the Actions tab) keeps it running."
+          elif [ "$age" -lt 50 ] && [ -n "$num" ]; then
+            gh issue close "$num" --comment "New commits keep the schedule on. Closing."
+          fi
+
+      - name: Fail the run when a check failed
+        if: steps.check.outcome != 'success'
+        run: exit 1
