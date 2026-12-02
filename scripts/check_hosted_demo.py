@@ -21,17 +21,29 @@ DOWN = {"PAUSED", "STOPPED", "BUILD_ERROR", "RUNTIME_ERROR", "CONFIG_ERROR", "NO
 
 
 def get(url, timeout=60):
-    with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "squadds-health-check"}), timeout=timeout) as r:
+    with urllib.request.urlopen(
+        urllib.request.Request(url, headers={"User-Agent": "squadds-health-check"}), timeout=timeout
+    ) as r:
         return r.status, r.read()
 
 
 def post_file(url, name, data, request, timeout=300):
     b = uuid.uuid4().hex
-    body = (f'--{b}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
-            "Content-Type: application/octet-stream\r\n\r\n").encode() + data + (
-        f'\r\n--{b}\r\nContent-Disposition: form-data; name="request"\r\n\r\n{json.dumps(request)}\r\n--{b}--\r\n').encode()
-    req = urllib.request.Request(url, data=body, headers={"Content-Type": f"multipart/form-data; boundary={b}",
-                                                          "User-Agent": "squadds-health-check"})
+    body = (
+        (
+            f'--{b}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+        ).encode()
+        + data
+        + (
+            f'\r\n--{b}\r\nContent-Disposition: form-data; name="request"\r\n\r\n{json.dumps(request)}\r\n--{b}--\r\n'
+        ).encode()
+    )
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={b}", "User-Agent": "squadds-health-check"},
+    )
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.status, json.loads(r.read())
 
@@ -90,7 +102,12 @@ def check_redirect(space):
 
 
 def main(out):
-    checks = [("API Space", check_space), ("API health", check_health), ("QCap prediction", check_qcap), ("demo page", check_demo)]
+    checks = [
+        ("API Space", check_space),
+        ("API health", check_health),
+        ("QCap prediction", check_qcap),
+        ("demo page", check_demo),
+    ]
     checks += [(f"redirect {s}", lambda s=s: check_redirect(s)) for s in REDIRECTS]
     failures = []
     for name, fn in checks:
