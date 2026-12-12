@@ -70,7 +70,7 @@ def solve_one(sc, p, threads, alpha, stack=None):
 
 def _executor(n, threads):
     from . import api as A
-    key = (n, threads, A._STATE["prior_impl"], repr(A._STATE["pr"]))
+    key = (n, threads, A._STATE["prior_impl"], repr(A._STATE["pr"]), A._STATE["stack"])
     if _EX.get("key") != key:
         if _EX.get("ex") is not None:
             _EX["ex"].shutdown(wait=False, cancel_futures=True)

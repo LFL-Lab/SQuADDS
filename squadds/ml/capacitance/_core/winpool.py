@@ -42,6 +42,8 @@ def _init(paths, impl, pr, state):
     from squadds.ml.capacitance._core._tlsq.embed import proxy
     A.set_prior_impl(impl)
     A.set_prior_stack(pr, 1)
+    from squadds.ml.capacitance._core import fastprior_pkg
+    fastprior_pkg.pool_worker()
     A._thread_limits(1)
     proxy.NUM_THREADS = 1
     proxy.SUBSTRATE.clear()

@@ -9,8 +9,8 @@ sys.path.insert(0, os.path.abspath('../..'))
 project = 'SQuADDS'
 copyright = '2026, Sadman Ahmed Shanto & Eli Levenson-Falk'
 author = 'Sadman Ahmed Shanto'
-version = "0.5.3"
-release = "0.5.3"
+version = "0.6.0"
+release = "0.6.0"
 
 # General configuration
 exclude_patterns = [

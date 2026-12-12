@@ -18,6 +18,8 @@ where possible, only module bindings changed):
   gpu       dense assembly + Cholesky on CUDA (only when torch.cuda is available)
   mixed     float32 Cholesky + float64 iterative refinement (only if gated, see MIXED_GATED)
   ritz      Rayleigh-Ritz window / local solves (template start, tau 1e-3, dense <= 3,000 panels), certified
+  fast      (on top of exact / exact_compiled, see "fast solver") the faster window solves: (i) on the CPU by default,
+            (ii) on a CUDA GPU with TLSQ_PRIOR_GPU=1; TLSQ_PRIOR_FAST=0 turns them off
 Parallel windows fork (the vendor's pool); on macOS they are always off (Accelerate is not fork-safe) and the prior
 runs serially. Environment: TLSQ_PRIOR_CPUS (CPUs; default cgroup / affinity aware), TLSQ_PRIOR_WORKERS (window workers; default =
 CPUs), TLSQ_PRIOR_MODE (default mode of install() without arguments).
@@ -41,7 +43,7 @@ MIXED_GATED = True  # PROTOCOL.md G3 passed on Discovery x86 (A5): prior <= 4.4e
 COMPONENTS = ("fv", "parallel", "hmat_vec", "compiled", "gpu", "mixed", "ritz")
 CFG = dict(device="cuda", gpu_min=2000, gpu_dense_max=60000, rows=4096, ritz_tau=1e-3, ritz_maxit=12, ritz_dense_n=3000,
            ritz_start="tmpl", refine_steps=6, refine_tol=1e-13)
-STATE = dict(mode=None, components=(), cpus=1, workers=1, gpu=False, value_patch=None, target=None, parallel_off=None)
+STATE = dict(mode=None, components=(), cpus=1, workers=1, gpu=False, value_patch=None, target=None, parallel_off=None, fast=None)
 F = P = FL = None  # bound vendor modules: fastprior, proxy, fastprior_loc
 _ORIG: dict = {}
 _UNDO: list = []
@@ -1153,6 +1155,679 @@ def certificates(clear=True) -> list:
     return out
 
 
+# ------------------------------------------------------------------------------------------------ fast solver
+# agents/gpu_prior (code_e: scripts/gpu_prior/gpu_prior.py 92aec3399445), installed on top of the stack (after the value patch).
+# (i)  "eB", CPU, default: indefinite dense windows detected from the overlap block and solved by a float32 Cholesky + float64
+#      Schur block + refinement; block PCG for the H-matrix windows; memoised level-independent work, ref_gap by an STRtree;
+#      one fork pool over both mesh levels (all CPUs). Final matrix within 1e-6 relative of the solver without it.
+# (ii) "g60LU", CUDA GPU, opt-in (TLSQ_PRIOR_GPU=1, Linux): windows meshed on forked CPU workers, dense fill and
+#      Cholesky (LU when indefinite) on the GPU up to 60,000 panels; memo and tree as (i). Within 3e-6 relative.
+# TLSQ_PRIOR_FAST=0 turns both off (the solver as before).
+FAST = dict(cpu_indef=None, bpcg=False, refgap=False, memo=False, pool2=False, gpu=False, indef_min_n=2000, border_max=4000,
+            indef_tol=1e-6, border_steps=10, refine_tol=1e-13, bpcg_tol=1e-10, bpcg_rank=1e-10, pool_levels=(1.5, 3.0),
+            pool_workers=None, x_max=60000, gpu_min=2000, workers=None, rows=4096, dev="cuda")
+FAST_ARMS = {"eB": dict(cpu_indef="border", bpcg=True, refgap=True, memo=True, pool2=True),
+             "g60LU": dict(gpu=True, x_max=60000, refgap=True, memo=True)}
+_FAST_MAIN = [0]
+_FPREV: dict = {}
+
+
+def fast_arm():
+    """The fast solver this process installs: None (TLSQ_PRIOR_FAST=0), 'g60LU' (TLSQ_PRIOR_GPU=1 with CUDA, Linux), else 'eB'."""
+    if os.environ.get("TLSQ_PRIOR_FAST", "1") == "0":
+        return None
+    if os.environ.get("TLSQ_PRIOR_GPU", "0") == "1" and sys.platform.startswith("linux") and _gpu_available():
+        return "g60LU"
+    return "eB"
+
+
+def _fmain() -> bool:
+    return os.getpid() == _FAST_MAIN[0]
+
+
+def pool_worker() -> None:
+    """A spawned window worker (winpool): window jobs run in this process, never a pool of its own."""
+    _FAST_MAIN[0] = -1
+    _CHILD[0] = True
+
+
+def _overlap_set(c, wh, o):
+    import shapely
+    boxes = shapely.box(c[:, 0] - wh[:, 0] / 2, c[:, 1] - wh[:, 1] / 2, c[:, 0] + wh[:, 0] / 2, c[:, 1] + wh[:, 1] / 2)
+    a, b = shapely.STRtree(boxes).query(boxes, predicate="intersects")
+    m = (a < b) & (o[a] != o[b])
+    a, b = a[m], b[m]
+    ov = shapely.area(shapely.intersection(boxes[a], boxes[b])) > 1e-9
+    return np.unique(np.r_[a[ov], b[ov]])
+
+
+def _sym_block(A, S):
+    As = A[np.ix_(S, S)]
+    return np.tril(As) + np.tril(As, -1).T
+
+
+def detect_indef(A, c, wh, o):
+    """(indefinite?, overlap panel set): min eigenvalue of the overlap block < -indef_tol x its max eigenvalue."""
+    S = _overlap_set(c, wh, o)
+    ind = False
+    if 0 < len(S) <= FAST["border_max"]:
+        ev = np.linalg.eigvalsh(_sym_block(A, S))
+        ind = bool(ev[0] < -FAST["indef_tol"] * ev[-1])
+    return ind, S
+
+
+def _ldl(A, B):
+    from scipy.linalg import solve
+    return solve(A, B, lower=True, assume_a="sym", overwrite_a=True, check_finite=False)
+
+
+def border_solve(A, B, S):
+    """A (lower triangle, Fortran) X = B by float32 Cholesky of the panels outside S, the float64 Schur complement on S and
+    float64 refinement on the full system; LinAlgError when the clean block is not PD or refinement stalls."""
+    from scipy.linalg import lu_factor, lu_solve
+    from scipy.linalg.blas import dsymm
+    n = A.shape[0]
+    cl = np.setdiff1d(np.arange(n), S)
+    cf = cho_factor(A[np.ix_(cl, cl)].astype(np.float32, order="F"), lower=True, overwrite_a=True, check_finite=False)
+    A12 = A[np.maximum(cl[:, None], S[None, :]), np.minimum(cl[:, None], S[None, :])]
+    Y = cho_solve(cf, A12.astype(np.float32), check_finite=False).astype(float)
+    lu = lu_factor(_sym_block(A, S) - A12.T @ Y, check_finite=False)
+
+    def bs(R):
+        y = cho_solve(cf, R[cl].astype(np.float32), check_finite=False).astype(float)
+        x2 = lu_solve(lu, R[S] - A12.T @ y, check_finite=False)
+        X = np.empty_like(R)
+        X[cl] = y - Y @ x2
+        X[S] = x2
+        return X
+    B = np.asfortranarray(B, dtype=float)
+    X = bs(B)
+    bn = np.linalg.norm(B, axis=0)
+    for _ in range(FAST["border_steps"]):
+        R = B - dsymm(1.0, A, X, side=0, lower=1)
+        if (np.linalg.norm(R, axis=0) <= FAST["refine_tol"] * bn).all():
+            return X
+        X += bs(R)
+    raise np.linalg.LinAlgError("bordered solve: refinement did not converge")
+
+
+def block_pcg(c, wh, o, n_metals, eps_r, cols):
+    """Panel charges for the metals `cols` by block PCG on the compiled operator and block-Jacobi preconditioner (FastOp); a
+    metal without panels raises at once (as compiled_pcg)."""
+    from scipy.linalg import qr
+    Ball = (o[:, None] == np.arange(n_metals)[None, :]).astype(float)
+    if not np.all(Ball.sum(0) > 0):
+        raise np.linalg.LinAlgError("H-matrix PCG: a metal without panels (zero right-hand side; frozen: NaN residual)")
+    B = np.ascontiguousarray(Ball[:, cols])
+    bn = np.sqrt((B * B).sum(0))
+    op = FastOp(c, wh, o, eps_r, n_metals, h_eps=P.HMAT["eps"])
+    X, R = np.zeros_like(B), B.copy()
+
+    def orth(Z):
+        Qz, Rz, _ = qr(Z, mode="economic", pivoting=True, check_finite=False)
+        d = np.abs(np.diag(Rz))
+        k = int((d > FAST["bpcg_rank"] * d[0]).sum()) if len(d) and d[0] > 0 else 0
+        return np.ascontiguousarray(Qz[:, :k])
+    Pd = orth(op.bj(R))
+    res = np.inf
+    for _ in range(P.HMAT["maxit"]):
+        if Pd.shape[1] == 0:
+            break
+        Q = op.matvec(Pd)
+        G = Pd.T @ Q
+        G = 0.5 * (G + G.T)
+        al = np.linalg.solve(G, Pd.T @ R)
+        X += Pd @ al
+        R -= Q @ al
+        res = (np.sqrt((R * R).sum(0)) / bn).max()
+        if res < FAST["bpcg_tol"]:
+            return X
+        if not np.isfinite(res):
+            break
+        Z = op.bj(R)
+        Pd = orth(Z - Pd @ np.linalg.solve(G, Q.T @ Z))
+    raise np.linalg.LinAlgError(f"block PCG did not converge (residual {res:.1e})")
+
+
+def _dense_cpu(c, wh, o, metals, cols, eps_r, all_rhs):
+    """priorv2._solve's dense branch with the indefinite-window detection (Q None: the solve as before)."""
+    A = P._assemble(c, wh, P.rect_self(wh[:, 0], wh[:, 1]), eps_r, P.rect_potential)
+    Bm = (o[:, None] == cols[None, :]).astype(float)
+    if not isinstance(A, np.ndarray) or len(c) < FAST["indef_min_n"]:
+        return A, Bm, None
+    ind, S = detect_indef(A, c, wh, o)
+    if not ind:
+        return A, Bm, None
+    if all_rhs:
+        raise np.linalg.LinAlgError("not positive definite (detected: negative eigenvalue of the overlap block)")
+    try:
+        return A, Bm, border_solve(A, Bm, S)
+    except np.linalg.LinAlgError:
+        return A, Bm, _ldl(A, Bm)
+
+
+def _pv2_solve(c, wh, o, metals, cols, eps_r, all_rhs):
+    """priorv2._solve with the indefinite-window solve and the block PCG."""
+    if len(c) <= P.DENSE_MAX:
+        A, Bm, Q = _dense_cpu(c, wh, o, metals, cols, eps_r, all_rhs)
+        if Q is None:
+            Q = P._chol_solve(A, Bm) if all_rhs else F._sym_solve(A, Bm)
+        return np.stack([Q[o == a].sum(0) for a in range(len(metals))], 1)
+    if "compiled" in STATE["components"]:
+        Q = block_pcg(c, wh, o, len(metals), eps_r, cols)
+        return np.stack([Q[o == a].sum(0) for a in range(len(metals))], 1)
+    return _FPREV["pv2_solve"](c, wh, o, metals, cols, eps_r, all_rhs)
+
+
+def _mom_fast_bpcg(c, wh, o, n_metals, eps_r=11.45, dense_max=None):
+    n = len(c)
+    if n <= (P.DENSE_MAX if dense_max is None else dense_max) or "compiled" not in STATE["components"]:
+        return _FPREV["mom_fast"](c, wh, o, n_metals, eps_r, dense_max)
+    return block_pcg(c, wh, o, n_metals, eps_r, np.arange(n_metals))
+
+
+def ref_gap_tree(metals, sliver=None):
+    """fastprior_loc.ref_gap with the pair distances from an STRtree (same shapely.distance values, same order of
+    arguments): sliver pairs within `sliver`, the smallest non-sliver gap within a growing radius."""
+    import shapely
+    sliver = FL.SLIVER_UM if sliver is None else sliver
+    n = len(metals)
+    if n < 12:
+        return _FPREV["ref_gap"](metals, sliver)
+    gmin, size = F._gap_size(metals)
+    arr = np.empty(n, dtype=object)
+    arr[:] = metals
+    tree = shapely.STRtree(arr)
+    seen: dict = {}
+
+    def pairs(r):  # distances of every pair within r (each pair computed once over the growing radius)
+        a, b = tree.query(arr, predicate="dwithin", distance=r)
+        m = a < b
+        a, b = a[m], b[m]
+        new = [(i, j) for i, j in zip(a.tolist(), b.tolist()) if (i, j) not in seen]
+        if new:
+            ia, ib = np.array(new).T
+            for (i, j), v in zip(new, shapely.distance(arr[ia], arr[ib]).tolist()):
+                seen[(i, j)] = v
+        return np.array([seen[(i, j)] for i, j in zip(a.tolist(), b.tolist())])
+    r = max(4 * sliver, 2 * gmin)
+    n_sl = None
+    while r < 4 * size:
+        d = pairs(r)
+        if n_sl is None:
+            n_sl = int((d < sliver).sum())  # every sliver pair is within r (r >= sliver)
+        ok = d >= sliver
+        if ok.any():
+            return float(d[ok].min()), float(gmin), float(size), n_sl
+        r *= 4
+    return _FPREV["ref_gap"](metals, sliver)
+
+
+_MEMO: dict = {}
+
+
+def _memo(name, fn, key):
+    """Memoise fn on key(*args) (ids of the geometry objects, kept alive in the cache, plus value arguments and the substrate)."""
+    def g(*a, **kw):
+        k = (name, P.SUBSTRATE.get("model"), P.SUBSTRATE.get("t_um"), F.ALPHA_GAP_SHARE) + key(*a, **kw)
+        hit = _MEMO.get(k)
+        if hit is not None:
+            return hit[1]
+        out = fn(*a, **kw)
+        if len(_MEMO) > 64:
+            _MEMO.clear()
+        _MEMO[k] = ((a, kw), out)
+        return out
+    g.__wrapped__ = fn
+    return g
+
+
+def _ids(G, conds):
+    return (id(G), len(conds), id(conds[0]) if len(conds) else 0, id(conds[-1]) if len(conds) else 0)
+
+
+def _enc(v):
+    return (v.dtype.str, v.shape, v.tobytes()) if isinstance(v, np.ndarray) else repr(v)
+
+
+def _key_gen(G, conds, *a, **kw):
+    return _ids(G, conds) + tuple(_enc(v) for v in a) + tuple((k, _enc(v)) for k, v in sorted(kw.items()))
+
+
+def _key_metals(metals, *a, **kw):
+    return (id(metals[0]), len(metals), id(metals[1]) if len(metals) > 1 else 0, id(metals[-1])) + \
+        tuple(_enc(v) for v in a) + tuple((k, _enc(v)) for k, v in sorted(kw.items()))
+
+
+class _SerialEx:
+    """Stand-in for the fork pool where there is none (Windows) or it is not safe (macOS: Accelerate): every window is
+    prepared in the main process."""
+    def submit(self, fn, *a):
+        from concurrent.futures import Future
+        f = Future()
+        f.set_result(fn(*a))
+        return f
+
+    def shutdown(self, wait=True, cancel_futures=False):
+        pass
+
+
+def _fast_child_init():
+    _FAST_MAIN[0] = -1
+    _CHILD[0] = True
+    STATE["gpu"] = False
+    _set_threads(1)
+    P.DENSE_MAX = FROZEN_DENSE_MAX
+
+
+_P2: dict = {}
+
+
+def _p2_init():
+    _fast_child_init()
+    _set_threads(_P2["threads"])
+
+
+def _p2_job(lv, k):
+    """Worker: window k of level lv by the installed window job."""
+    old = F._LITE
+    F._LITE = _P2["L"][lv]
+    try:
+        return _P2["job"](k)
+    finally:
+        F._LITE = old
+
+
+def _level_of(L):
+    """The level (cells per gap) of a window plan: a pool level when L['h'] is exactly gap / level, else gap / h."""
+    for p in FAST["pool_levels"]:
+        if L["h"] == L["gap"] / p:
+            return p
+    return L["gap"] / L["h"]
+
+
+def _plan_key(L):
+    return (id(L["G"]), len(L["conds"]), float(L["gap"]), float(L["R_g"]), float(L["margin"]), float(L["budget"]),
+            tuple(L["levels"]), tuple(tuple(int(i) for i in c) for c in L["cores"]))
+
+
+def _p2_drop(keep=None):
+    """Shut down the window runs of other layouts (a level that was prefetched but never asked for)."""
+    for r in list(_P2.get("runs", [])):
+        if keep is None or r["key"][0] != keep:
+            r["ex"].shutdown(wait=False, cancel_futures=True)
+            _P2["runs"].remove(r)
+
+
+def _p2_start():
+    from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import get_context
+    L = dict(F._LITE)
+    _p2_drop(id(L["G"]))
+    lv = _level_of(L)
+    Ls = {lv: L}
+    if lv in FAST["pool_levels"]:  # prefetch only the finer pool levels (a level outside the pool list runs alone)
+        for p in FAST["pool_levels"]:
+            if p > lv:
+                Ls[p] = dict(L, h=L["gap"] / p)
+    _P2.update(L=Ls)
+    K = len(L["cores"])
+    nw = max(1, min(FAST["pool_workers"] or STATE["cpus"], K * len(Ls)))
+    _P2["threads"] = max(1, STATE["cpus"] // nw)  # as the vendor pool: CPUs // workers threads per worker
+    ex = ProcessPoolExecutor(nw, mp_context=get_context("fork"), initializer=_p2_init) if sys.platform.startswith("linux") else _SerialEx()
+    fut = {}
+    for p in sorted(Ls, reverse=True):  # the finer (longer) level first, then the current one
+        for k in range(K):
+            fut[(p, k)] = ex.submit(_p2_job, p, k)
+    run = dict(ex=ex, fut=fut, key=_plan_key(L), L=Ls, left=K * len(Ls))
+    _P2.setdefault("runs", []).append(run)
+    return lv, run
+
+
+def _p2_lite_job(k):
+    if not _fmain():
+        return _P2["job"](k)
+    L = F._LITE
+    lv = _level_of(L)
+    run = None
+    for r in _P2.get("runs", []):
+        if (lv, k) in r["fut"] and r["key"] == _plan_key(L) and L["h"] == r["L"][lv]["h"]:
+            run = r
+            break
+    if run is None:
+        if k != 0:
+            return _P2["job"](k)
+        lv, run = _p2_start()
+    out = run["fut"].pop((lv, k)).result()
+    run["left"] -= 1
+    if run["left"] == 0:
+        run["ex"].shutdown(wait=True)
+        _P2["runs"].remove(run)
+    return out
+
+
+# (ii) on the GPU
+
+
+class _GDev:
+    def __init__(self, t, n):
+        self.t, self.n = t, n
+
+
+_TT: dict = {}  # device image tables per substrate / eps_r
+_RUN: dict = {}
+_MEMO_WIN: dict = {}
+_MEMO_MESH: dict = {}
+_NEAR: dict = {}  # window k -> (c, wh, ii, jj): near-pair candidates of the first mesh, computed by the worker
+_CUR = [None]
+
+
+def _tables(eps_r, dev):
+    """Image-term table on the device (cached per substrate / eps_r); None for the half-space kernel."""
+    import torch
+    if P._image_correction(np.zeros(1), eps_r) is None:
+        return None
+    key = (P.SUBSTRATE["model"], float(P.SUBSTRATE["t_um"]), float(eps_r), str(dev))
+    if key not in _TT:
+        if len(_TT) >= 8:
+            _TT.clear()
+        du, T = P._IMG_CACHE[key[:3]][:2]
+        _TT[key] = (float(du), torch.as_tensor(T, dtype=torch.float64, device=dev))
+    return _TT[key]
+
+
+def _interp_t(d, tab):
+    import torch
+    du, T = tab
+    u = d / du
+    j = torch.clamp(u.floor().long(), 0, len(T) - 2)
+    f = u - j
+    return T[j] + f * (T[j + 1] - T[j])
+
+
+def _G_t(x, y):
+    import torch
+    ax, ay = x.abs(), y.abs()
+    g1 = torch.where(ax > 0, x * torch.asinh(y / torch.where(ax > 0, ax, torch.ones_like(ax))), torch.zeros_like(x))
+    g2 = torch.where(ay > 0, y * torch.asinh(x / torch.where(ay > 0, ay, torch.ones_like(ay))), torch.zeros_like(y))
+    return g1 + g2
+
+
+def _rect_potential_t(p, cq, wh):
+    """proxy.rect_potential in torch (same formula)."""
+    x1, x2 = cq[:, 0] - wh[:, 0] / 2 - p[:, 0], cq[:, 0] + wh[:, 0] / 2 - p[:, 0]
+    y1, y2 = cq[:, 1] - wh[:, 1] / 2 - p[:, 1], cq[:, 1] + wh[:, 1] / 2 - p[:, 1]
+    return (_G_t(x2, y2) - _G_t(x1, y2) - _G_t(x2, y1) + _G_t(x1, y1)) / (wh[:, 0] * wh[:, 1])
+
+
+def _far_torch(x, y, tab, k, A, ar):
+    import torch
+    n = A.shape[0]
+    for r0 in range(0, n, FAST["rows"]):
+        r1 = min(r0 + FAST["rows"], n)
+        d = torch.sqrt((x[r0:r1, None] - x[None, :]) ** 2 + (y[r0:r1, None] - y[None, :]) ** 2)
+        corr = _interp_t(d, tab) if tab is not None else None
+        d[ar[:r1 - r0], ar[:r1 - r0] + r0] = 1.0
+        blk = 1.0 / d
+        if corr is not None:
+            blk += corr
+        A[r0:r1] = blk / k
+        del d, blk, corr
+
+
+def gpu_fill(c, wh, diag, eps_r, near):
+    """The dense MoM matrix of proxy._assemble (full symmetric, float64) on the device: far 1/d + image term (uniform-table
+    interpolation), near pairs (d < 1.5 max side; candidates from proxy._near_pairs on the CPU) by the exact rectangle
+    potential (+ image term), diagonal = diag (+ image term at 0); all divided by 4 pi eps0 eps_eff."""
+    import torch
+    dev = FAST["dev"]
+    n = len(c)
+    k = 4 * np.pi * P.EPS0_FF_PER_UM * (eps_r + 1) / 2
+    tab = _tables(eps_r, dev)
+    ct = torch.as_tensor(np.ascontiguousarray(c), dtype=torch.float64, device=dev)
+    x, y = ct[:, 0], ct[:, 1]
+    A = torch.empty((n, n), dtype=torch.float64, device=dev)
+    _far_torch(x, y, tab, k, A, torch.arange(min(FAST["rows"], n), device=dev))
+    nm = _NEAR.get(_CUR[0]) if _fmain() else None
+    if nm is not None and nm[0].shape == c.shape and np.array_equal(nm[0], c) and np.array_equal(nm[1], wh):
+        ii, jj = nm[2], nm[3]
+    else:
+        ii, jj = P._near_pairs(c, wh.max(1))
+    if len(ii):
+        ti, tj = torch.as_tensor(ii, device=dev), torch.as_tensor(jj, device=dev)
+        wt = torch.as_tensor(np.ascontiguousarray(wh), dtype=torch.float64, device=dev)
+        if near is P.rect_potential:
+            v = 0.5 * (_rect_potential_t(ct[ti], ct[tj], wt[tj]) + _rect_potential_t(ct[tj], ct[ti], wt[ti])) / k
+        else:
+            v = torch.as_tensor(0.5 * (near(c[ii], c[jj], wh[jj]) + near(c[jj], c[ii], wh[ii])) / k, device=dev)
+        if tab is not None:
+            v = v + _interp_t(torch.sqrt(((ct[ti] - ct[tj]) ** 2).sum(1)), tab) / k
+        A[ti, tj] = v
+        A[tj, ti] = v
+    img0 = P._image_correction(np.zeros(1), eps_r)
+    dg = diag / k if img0 is None else (diag + img0[0]) / k
+    ia = torch.arange(n, device=dev)
+    A[ia, ia] = torch.as_tensor(dg, dtype=torch.float64, device=dev)
+    return A
+
+
+def _release(big):
+    if big:
+        import torch
+        torch.cuda.empty_cache()
+
+
+def gpu_solve(A: _GDev, B):
+    """Cholesky solve of the device matrix with B (numpy); LinAlgError if not positive definite (as the CPU solve)."""
+    import torch
+    t = A.t
+    Bt = torch.as_tensor(np.ascontiguousarray(B), dtype=torch.float64, device=t.device)
+    L, info = torch.linalg.cholesky_ex(t)
+    if int(info) > 0:
+        del L
+        raise np.linalg.LinAlgError("not positive definite (device Cholesky)")
+    out = torch.cholesky_solve(Bt, L).cpu().numpy()
+    A.t = None
+    del L, Bt, t
+    _release(A.n > 20000)
+    return out
+
+
+def indef_solve(A: _GDev, B):
+    """Not positive definite: partial-pivot LU on the device (getrf / getrs); a singular pivot or a non-finite solution falls
+    back to the host LDL^T."""
+    import torch
+    t = A.t
+    Bt = torch.as_tensor(np.ascontiguousarray(B), dtype=torch.float64, device=t.device)
+    LU, piv, info = torch.linalg.lu_factor_ex(t)
+    ok = int(info) == 0
+    X = torch.linalg.lu_solve(LU, piv, Bt) if ok else None
+    del LU, piv
+    if ok:
+        out = X.cpu().numpy()
+        if np.isfinite(out).all():
+            A.t = None
+            del X, Bt, t
+            _release(A.n > 20000)
+            return out
+    from scipy.linalg import solve
+    return solve(A.t.cpu().numpy(), B, lower=True, assume_a="sym", overwrite_a=True, check_finite=False)
+
+
+def _g_assemble(c, wh, diag, eps_r, near):
+    n = len(c)
+    if _fmain() and FAST["gpu_min"] <= n <= FAST["x_max"]:
+        return _GDev(gpu_fill(c, wh, diag, eps_r, near), n)
+    return _FPREV["assemble"](c, wh, diag, eps_r, near)
+
+
+def _g_chol_solve(A, B):
+    if isinstance(A, _GDev):
+        return gpu_solve(A, B)
+    return _FPREV["chol_solve"](A, B)
+
+
+def _g_sym_solve(A, B):
+    if isinstance(A, _GDev):
+        try:
+            return gpu_solve(A, B)
+        except np.linalg.LinAlgError:  # as the CPU _sym_solve: the indefinite system by a direct solve
+            return indef_solve(A, B)
+    return _FPREV["sym_solve"](A, B)
+
+
+def _g_lite_window(G, conds, core, *a, **kw):
+    v = _MEMO_WIN.get(tuple(int(i) for i in core))
+    if v is not None:
+        return v
+    return _FPREV["lite_window"](G, conds, core, *a, **kw)
+
+
+def _g_lite_mesh(metals, h, budget, n_core=0, levels=()):
+    v = _MEMO_MESH.get(id(metals))
+    if v is not None and v[0] == (float(h), float(budget), int(n_core), tuple(levels)):
+        del _MEMO_MESH[id(metals)]
+        return tuple(x.copy() if isinstance(x, np.ndarray) else x for x in v[1])
+    return _FPREV["lite_mesh"](metals, h, budget, n_core, levels)
+
+
+def _prep(k):
+    """Worker: window k built and meshed as the window job's first attempt; windows outside [gpu_min, x_max] panels are solved
+    here by the CPU path."""
+    import shapely
+    L = F._LITE
+    t0 = time.perf_counter()
+    core = L["cores"][k]
+    metals, halo = _FPREV["lite_window"](L["G"], L["conds"], core, L["R_g"], L["margin"], L["fill_um"], L["tree"], L["etched"])
+    t_build = time.perf_counter() - t0
+    bx = shapely.bounds(metals[0])
+    h = max(L["h"], max(bx[2] - bx[0], bx[3] - bx[1]) / 4096)
+    budget = L["budget"]
+    if F.LITE_WINDOW_PPG[0]:
+        h, budget = L["gap"] / F.LITE_WINDOW_PPG[0], np.inf
+    t1 = time.perf_counter()
+    mesh = _FPREV["lite_mesh"](metals, h, budget, len(core), L["levels"])
+    t_mesh = time.perf_counter() - t1
+    n = len(mesh[0])
+    if FAST["gpu_min"] <= n <= FAST["x_max"]:
+        t2 = time.perf_counter()
+        near = P._near_pairs(mesh[0], mesh[1].max(1))
+        return ("mesh", k, metals, halo, (float(h), float(budget), int(len(core)), tuple(L["levels"])), mesh, t_build,
+                t_mesh + (time.perf_counter() - t2), near)
+    _MEMO_WIN[tuple(int(i) for i in core)] = (metals, halo)
+    _MEMO_MESH[id(metals)] = ((float(h), float(budget), int(len(core)), tuple(L["levels"])), mesh)
+    out = _FPREV["lite_job"](k)
+    _MEMO_WIN.clear()
+    _MEMO_MESH.clear()
+    out[3]["build_s"] = t_build
+    out[3]["mesh_s"] += t_mesh
+    return "done", k, out
+
+
+def _start_run():
+    from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import get_context
+    K = len(F._LITE["cores"])
+    nw = max(1, min(FAST["workers"] or max(1, STATE["cpus"] - 1), K))
+    ex = ProcessPoolExecutor(nw, mp_context=get_context("fork"), initializer=_fast_child_init)
+    _RUN.clear()
+    _RUN.update(ex=ex, K=K, fut={k: ex.submit(_prep, k) for k in range(K)})
+
+
+def _g_lite_job(k):
+    if not _fmain():
+        return _FPREV["lite_job"](k)
+    if k == 0 or not _RUN:
+        _start_run()
+    r = _RUN["fut"][k].result()
+    if r[0] == "done":
+        out = r[2]
+    else:
+        _, _, metals, halo, args, mesh, t_build, t_mesh, near = r
+        _NEAR[int(k)] = (mesh[0], mesh[1], near[0], near[1])
+        _MEMO_WIN[tuple(int(i) for i in F._LITE["cores"][k])] = (metals, halo)
+        _MEMO_MESH[id(metals)] = (args, mesh)
+        _CUR[0] = int(k)
+        out = _FPREV["lite_job"](k)
+        _MEMO_WIN.clear()
+        _MEMO_MESH.clear()
+        _NEAR.pop(int(k), None)
+        out[3]["build_s"] = t_build
+        out[3]["mesh_s"] += t_mesh
+    if k == _RUN["K"] - 1:
+        _RUN["ex"].shutdown(wait=True)
+        _RUN.clear()
+        _release(True)
+    return out
+
+
+def _g_warm():
+    """CUDA context, cuSOLVER handle and the kernels used (once per process)."""
+    import torch
+    rng = np.random.default_rng(0)
+    c = rng.random((600, 2)) * 100
+    wh = np.full((600, 2), 0.5)
+    gpu_solve(_GDev(gpu_fill(c, wh, P.rect_self(wh[:, 0], wh[:, 1]), 11.45, P.rect_potential), 600), np.ones((600, 2)))
+    torch.cuda.synchronize()
+
+
+def _fast_install(arm):
+    """Install arm (FAST_ARMS) on the bound modules; returns the undo callable."""
+    from . import priorv2 as PV2
+    FAST.update(FAST_ARMS[arm])
+    undo = []
+
+    def put(mod, name, val):
+        undo.append((mod, name, getattr(mod, name)))
+        setattr(mod, name, val)
+    _FAST_MAIN[0] = os.getpid()
+    if STATE["gpu"]:  # fastprior_pkg's own GPU component is replaced by (ii), and off under (i)
+        put(P, "_assemble", _ORIG["assemble"])
+        put(P, "DENSE_MAX", _ORIG["dense_max"])
+        STATE["gpu"] = False
+    if FAST["cpu_indef"] or FAST["bpcg"]:
+        _FPREV["pv2_solve"] = PV2._solve
+        put(PV2, "_solve", _pv2_solve)
+    if FAST["bpcg"]:
+        _FPREV["mom_fast"] = P.mom_solve_fast
+        put(P, "mom_solve_fast", _mom_fast_bpcg)
+    if FAST["refgap"]:
+        _FPREV["ref_gap"] = FL.ref_gap
+        put(FL, "ref_gap", ref_gap_tree)
+    if FAST["memo"]:
+        for nm in ("canonical_frames", "pocket_ids", "formula_prior", "dipole_far"):
+            put(F, nm, _memo(nm, getattr(F, nm), _key_gen))
+        put(F, "gap_of", _memo("gap_of", F.gap_of, _key_metals))
+        put(F, "_gap_size", _memo("gap_size", F._gap_size, _key_metals))
+        put(FL, "ref_gap", _memo("ref_gap", FL.ref_gap, _key_metals))
+    if FAST["pool2"]:
+        _P2["job"] = F._lite_job
+        put(F, "_lite_job", _p2_lite_job)
+    if FAST["gpu"]:
+        import torch
+        torch.backends.cuda.preferred_linalg_library("cusolver")
+        put(P, "DENSE_MAX", max(FROZEN_DENSE_MAX, FAST["x_max"]))
+        _FPREV.update(assemble=P._assemble, chol_solve=P._chol_solve, sym_solve=F._sym_solve, lite_job=F._lite_job,
+                      lite_window=F._lite_window, lite_mesh=F._lite_mesh)
+        for mod, nm, fn in ((P, "_assemble", _g_assemble), (P, "_chol_solve", _g_chol_solve), (F, "_sym_solve", _g_sym_solve),
+                            (F, "_lite_job", _g_lite_job), (F, "_lite_window", _g_lite_window), (F, "_lite_mesh", _g_lite_mesh)):
+            put(mod, nm, fn)
+        _g_warm()
+
+    def uninstall_fast():
+        _p2_drop()
+        if _RUN:
+            _RUN["ex"].shutdown(wait=False, cancel_futures=True)
+            _RUN.clear()
+        for mod, nm, old in reversed(undo):
+            setattr(mod, nm, old)
+        _MEMO.clear()
+        _FPREV.clear()
+        _FAST_MAIN[0] = 0
+        FAST.update(cpu_indef=None, bpcg=False, refgap=False, memo=False, pool2=False, gpu=False)
+    return uninstall_fast
+
+
 # ------------------------------------------------------------------------------------------------ install
 
 
@@ -1245,6 +1920,11 @@ def install(mode=None, components=None, workers=None, cpus=None, target="auto", 
     if value_patch is not None:
         _UNDO.append(value_patch(F, P, FL))
         STATE["value_patch"] = getattr(value_patch, "__name__", str(value_patch))
+    arm = fast_arm() if comps and "ritz" not in comps and STATE["target"] == "geomgnn" else None
+    if arm:
+        STATE["workers"] = 1  # the fast solver runs its own window pool
+        _UNDO.append(_fast_install(arm))
+    STATE["fast"] = arm
     return dict(STATE)
 
 
@@ -1269,7 +1949,7 @@ def uninstall() -> None:
         except Exception:  # noqa: BLE001
             pass
     _TP.clear()
-    STATE.update(mode=None, components=(), workers=1, gpu=False, value_patch=None, parallel_off=None)
+    STATE.update(mode=None, components=(), workers=1, gpu=False, value_patch=None, parallel_off=None, fast=None)
 
 
 @contextlib.contextmanager

@@ -1,6 +1,23 @@
 Release Notes
 =============
 
+0.6.0 (2026-12-12)
+------------------
+
+- QCap's thin-film physics prior is solved faster, by default. Indefinite windows are found before any factorisation and
+  solved by a float32 Cholesky with a float64 Schur block and refinement, the H-matrix windows by block PCG, the work the two
+  mesh levels share is done once, and the windows of both levels run in one process pool. The 100-qubit, 781-conductor chip
+  takes 1.8 min instead of 3.4 min on an Apple M5 Pro laptop (18 threads), 19 min instead of 42 min on 2 EPYC CPUs and
+  29 min instead of 62 min on 2 Xeon threads. Small components change little (0.98x to 1.3x), and one mid-size layout got
+  slower: the 35-conductor grid, 0.85x on a 32-CPU GH200 node. No entry of the final matrix
+  of 0.1 fF or more moves by more than 1e-6 relative (measured at most 2.9e-7, 3.1e-5 fF; 98 % of the 5,902 test layouts
+  are bit-identical), so the errors against Q3D are unchanged. ``TLSQ_PRIOR_FAST=0`` restores the previous solver.
+- Optional GPU solver: with ``TLSQ_PRIOR_GPU=1`` on a Linux machine with a CUDA GPU, the windows are meshed on
+  CPU workers and filled and factorised on the GPU (dense up to 60,000 panels). On a GH200 node the chip takes 1.1 min
+  instead of 2.6 min. Its parity tolerance is 3e-6 relative, not 1e-6: on the windowed prior it measured at most 9.95e-7,
+  and on the global-solve comparison 2.67e-6 (9.8e-4 fF). The errors against Q3D are unchanged. Without the variable a
+  CUDA machine runs the CPU solver.
+
 0.5.3 (2026-11-19)
 ------------------
 

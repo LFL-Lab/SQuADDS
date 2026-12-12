@@ -231,7 +231,8 @@ def set_prior_stack(pr: dict, threads: int = 2) -> None:
     unapproved = [p for p in patches if p in VALUE_CHANGING and not pr.get("value_changing_approved")]
     if unapproved:
         raise ValueError(f"value-changing prior patches {unapproved} need prior.value_changing_approved in the registry")
-    key = (tuple(patches), mode, int(threads))
+    from .fastprior_pkg import fast_arm
+    key = (tuple(patches), mode, int(threads), fast_arm() if mode else None)
     if key == _STATE.get("stack"):
         return
     _teardown()

@@ -126,6 +126,11 @@ median times per layout with 2 threads (N is the size of the matrix, ground incl
 On an Apple M5 Pro laptop with 2 threads, ten designs on substrates other than the training one took a median of 3.6 s
 per layout with QCap and 0.16 s with QCap-Fast.
 
+Since SQuADDS 0.6.0 the physics prior is solved faster on large layouts (the 100-qubit chip: 1.8 min instead of 3.4 min on
+an M5 Pro laptop with 18 threads); the matrices agree with the earlier solver to 1e-6 relative. ``TLSQ_PRIOR_FAST=0`` runs
+the earlier solver. On Linux with a CUDA GPU, ``TLSQ_PRIOR_GPU=1`` also solves the prior's windows on the GPU (1.1 min
+for the chip on a GH200 node, agreement 3e-6 relative).
+
 7. Get help
 -----------
 
