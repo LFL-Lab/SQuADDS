@@ -9,8 +9,8 @@ between platforms (5e-3, as in ``test_ml_capacitance_parity.py``). Layouts: the 
 lattices and a 2 x 2 crop of the 100-qubit chip (k2).
 
 Speed: on two layouts with a reliable gain (lat1q 1.30x on an M5 Pro, 1.24x on 2 EPYC CPUs; shielded concentric 1.16x),
-the best of 3 predictions with the fast solver must not be slower than the best of 3 without it. The bound is loose on
-purpose (shared runners); the measured ratio is printed."""
+the best of 6 predictions with the fast solver must not be slower than the best of 6 without it (blocks of 3 in the order
+without, with, with, without). The bound is loose on purpose (shared runners); the measured ratio is printed."""
 
 from __future__ import annotations
 
@@ -88,11 +88,15 @@ def test_fast_prior_cpu(qcap, monkeypatch, name):
 @pytest.mark.parametrize("name", SPEED_LAYOUTS)
 def test_fast_prior_not_slower(qcap, monkeypatch, name):
     _run(qcap, name, monkeypatch, "1")  # compile / load the solver kernels once
-    _, _, old = _run(qcap, name, monkeypatch, "0", repeats=3)
-    _, arm, new = _run(qcap, name, monkeypatch, "1", repeats=3)
-    assert arm == "eB"
+    t, arms = {"0": [], "1": []}, {"0": set(), "1": set()}
+    for fast in ("0", "1", "1", "0"):  # ABBA blocks of 3: a runner that drifts faster or slower favours neither solver
+        _, arm, ts = _run(qcap, name, monkeypatch, fast, repeats=3)
+        t[fast] += ts
+        arms[fast].add(arm)
+    old, new = t["0"], t["1"]
+    assert arms == {"0": {None}, "1": {"eB"}}
     print(
-        f"fast prior speed {name} ({sys.platform}, {REF['threads']} threads): best of 3 {min(old):.2f} s -> {min(new):.2f} s, "
+        f"fast prior speed {name} ({sys.platform}, {REF['threads']} threads): best of 6 {min(old):.2f} s -> {min(new):.2f} s, "
         f"{min(old) / min(new):.2f}x"
     )
     assert min(new) <= 1.0 * min(old), (name, old, new)
