@@ -1,7 +1,7 @@
 Release Notes
 =============
 
-0.6.0 (2026-12-12)
+0.5.4 (2026-12-12)
 ------------------
 
 - QCap's thin-film physics prior is solved faster, by default. Indefinite windows are found before any factorisation and

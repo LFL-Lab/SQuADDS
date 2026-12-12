@@ -1,6 +1,6 @@
-"""The fast physics-prior solver (0.6.0): same answers as the solver before it, and not slower (integration: needs QCap).
+"""The fast physics-prior solver (0.5.4): same answers as the solver before it, and not slower (integration: needs QCap).
 
-Parity: QCap is run on each layout with ``TLSQ_PRIOR_FAST=0`` (the solver before 0.6.0, CPU only) and with the fast solver, in
+Parity: QCap is run on each layout with ``TLSQ_PRIOR_FAST=0`` (the solver before 0.5.4, CPU only) and with the fast solver, in
 this process: no entry of 0.1 fF or more may move by more than 1e-6 relative on the CPU (the default) or 3e-6 relative on a
 CUDA GPU (``TLSQ_PRIOR_GPU=1``, Linux; skipped without CUDA). The GPU tolerance is wider because its measured margin is thin:
 9.95e-7 on the windowed prior and 2.67e-6 (9.8e-4 fF) on the global-solve comparison. The stored matrices
