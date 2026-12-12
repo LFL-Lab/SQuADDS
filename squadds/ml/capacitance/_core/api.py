@@ -420,7 +420,8 @@ def predict_scene(P: I.Predictor, sc: Scene, alpha=None, local_gap=None, stack=N
             for p in lvls:
                 if local_gap:
                     from ._tlsq.embed.fastprior_loc import micro_mom_loc
-                    with proxy.substrate("slab_open", t_um), _quiet_mixed_cast():
+                    from .fastprior_pkg import levels as _want
+                    with proxy.substrate("slab_open", t_um), _quiet_mixed_cast(), _want(lvls):
                         mat, _, _ = micro_mom_loc(sc.conductors[0].geom, [c.geom for c in sc.conductors[1:]], eps_r=eps_r, ppg=p)
                     priors[p] = -mat
                 else:

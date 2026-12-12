@@ -1438,6 +1438,19 @@ def _p2_job(lv, k):
         F._LITE = old
 
 
+_WANT = [()]
+
+
+@contextlib.contextmanager
+def levels(lv):
+    """The prior levels this request solves, in order: the window pool prefetches only those (none outside this block)."""
+    _WANT[0] = tuple(float(p) for p in lv)
+    try:
+        yield
+    finally:
+        _WANT[0] = ()
+
+
 def _level_of(L):
     """The level (cells per gap) of a window plan: a pool level when L['h'] is exactly gap / level, else gap / h."""
     for p in FAST["pool_levels"]:
@@ -1466,9 +1479,9 @@ def _p2_start():
     _p2_drop(id(L["G"]))
     lv = _level_of(L)
     Ls = {lv: L}
-    if lv in FAST["pool_levels"]:  # prefetch only the finer pool levels (a level outside the pool list runs alone)
+    if lv in FAST["pool_levels"]:  # prefetch the finer pool levels this request solves (a level outside the pool list runs alone)
         for p in FAST["pool_levels"]:
-            if p > lv:
+            if p > lv and p in _WANT[0]:
                 Ls[p] = dict(L, h=L["gap"] / p)
     _P2.update(L=Ls)
     K = len(L["cores"])

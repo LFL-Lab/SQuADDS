@@ -271,11 +271,12 @@ def _solve_levels(sc, levels, threads, eps_r, t_um) -> tuple[dict, dict]:
         priorv2.clear()
     out, tm = {}, {}
     old = fastprior.ALPHA_GAP_SHARE
+    from .fastprior_pkg import levels as _want
     try:
         fastprior.ALPHA_GAP_SHARE = ALPHA
         for p in levels:
             t = time.perf_counter()
-            with proxy.substrate("slab_open", t_um), A._quiet_mixed_cast():
+            with proxy.substrate("slab_open", t_um), A._quiet_mixed_cast(), _want(levels):
                 mat, _, _ = micro_mom_loc(sc.conductors[0].geom, [c.geom for c in sc.conductors[1:]], eps_r=eps_r, ppg=p)
             out[p] = -mat
             tm[f"{p:g}"] = time.perf_counter() - t
