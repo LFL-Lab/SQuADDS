@@ -15,12 +15,12 @@ Release Notes
   smallest free memory of the process's cgroup and its ancestors, e.g. a Slurm job), an explicit ``TLSQ_PRIOR_WORKERS``
   included. A pool worker gets CPUs // workers BLAS threads when the BLAS is fork-safe (OpenBLAS on pthreads, MKL
   sequential or on Intel OpenMP) and one thread otherwise.
-  The 100-qubit, 781-conductor chip takes 1.6 min instead of 3.2 min on an Apple M5 Pro laptop (18 threads, medians of 5
-  and 3 runs: 95 s against 193 s). With the development version of the solver it took 19 min instead of 42 min on
+  The 100-qubit, 781-conductor chip takes 1.9 min instead of 3.4 min on an Apple M5 Pro laptop (18 threads, median of 3
+  runs against one run in the same session: 116 s against 206 s). With the development version of the solver it took 19 min instead of 42 min on
   2 EPYC CPUs and 29 min instead of 62 min on 2 Xeon threads; small components changed little (0.98x to 1.3x), and one
   mid-size layout got slower: the 35-conductor grid, 0.85x with the CPU solver on 32 CPUs of a GH200 node.
   On the nine test layouts and the 100-qubit chip, no entry of the final matrix of 0.1 fF or more moved by more than
-  1e-6 relative from 0.5.3. On the laptop chip the largest change is 2.1e-7 (MAE 2.2e-8 fF, RMSE 4.5e-7 fF), so the
+  1e-6 relative from 0.5.3. On the laptop chip the largest change is 2.1e-7 (MAE 1.7e-8 fF, RMSE 4.4e-7 fF), so the
   errors against Q3D are unchanged. ``TLSQ_PRIOR_FAST=0`` restores the 0.5.3 solver (``0``, ``false``, ``no`` and
   ``off`` all turn a switch off).
 - On Linux with a CUDA GPU, the GPU solver is on by default. The windows are meshed on CPU workers and filled and
