@@ -9,14 +9,16 @@ Release Notes
   solved by a float32 Cholesky with a float64 Schur block and refinement. The H-matrix windows are solved by block PCG,
   falling back to the 0.5.3 PCG if it fails, and the work the mesh levels share is done once. On Linux the windows of the
   levels a request solves run in one process pool; ``TLSQ_PRIOR_WORKERS`` sets its size, and 1 means no pool
-  (layouts with fewer than 12 conductors run without one).
+  (layouts with fewer than 12 conductors, and predictions inside a daemonic process such as a ``multiprocessing.Pool``
+  worker, run without one; this holds for the GPU solver's meshing workers too).
   The 100-qubit, 781-conductor chip takes 1.6 min instead of 3.2 min on an Apple M5 Pro laptop (18 threads, medians of 5
   and 3 runs: 95 s against 193 s). With the development version of the solver it took 19 min instead of 42 min on
   2 EPYC CPUs and 29 min instead of 62 min on 2 Xeon threads; small components changed little (0.98x to 1.3x), and one
   mid-size layout got slower: the 35-conductor grid, 0.85x with the CPU solver on 32 CPUs of a GH200 node.
-  No entry of the final matrix of 0.1 fF or more moves by more than 1e-6 relative from 0.5.3. On the laptop chip the
-  largest change is 2.1e-7 (MAE 2.2e-8 fF, RMSE 4.5e-7 fF), so the errors against Q3D are unchanged.
-  ``TLSQ_PRIOR_FAST=0`` restores the 0.5.3 solver.
+  On the nine test layouts and the 100-qubit chip, no entry of the final matrix of 0.1 fF or more moved by more than
+  1e-6 relative from 0.5.3. On the laptop chip the largest change is 2.1e-7 (MAE 2.2e-8 fF, RMSE 4.5e-7 fF), so the
+  errors against Q3D are unchanged. ``TLSQ_PRIOR_FAST=0`` restores the 0.5.3 solver (``0``, ``false``, ``no`` and
+  ``off`` all turn a switch off).
 - On Linux with a CUDA GPU, the GPU solver is on by default. The windows are meshed on CPU workers and filled and
   factorised on the GPU: dense up to 60,000 panels or as many as the device memory holds, one window at a time per GPU.
   A window that runs out of device memory, or hits a CUDA error, is solved again on the CPU. On a GH200 node the chip
@@ -25,7 +27,8 @@ Release Notes
   The mid-size layouts then run their two prior levels in one process instead of two level workers (35 conductors: 8.5 s
   to 5.9 s). Its parity tolerance is 3e-6 relative, not 1e-6. Measured on the GH200 it is bit-identical to 0.5.3's own
   default there (0.5.3's GPU component), and at most 5.9e-7 from 0.5.3 with the GPU hidden (the chip: MAE 4.3e-7 fF,
-  RMSE 2.9e-6 fF). The errors against Q3D are unchanged. ``TLSQ_PRIOR_GPU=0`` turns it off (the CPU solver).
+  RMSE 2.9e-6 fF). The errors against Q3D are unchanged. ``TLSQ_PRIOR_GPU=0`` turns it off (the CPU solver), and so
+  does a GPU that fails to start.
 - The result's ``prior_stack`` records the solver: ``"solver"`` is ``"eB"`` (CPU), ``"g60LU"`` (GPU) or ``"0.5.3"``.
 
 0.5.3 (2026-11-19)
