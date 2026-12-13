@@ -1161,7 +1161,7 @@ def certificates(clear=True) -> list:
 #      indefiniteness from the overlap block, an indefinite one solved by a float32 Cholesky + float64 Schur block +
 #      refinement; block PCG for the H-matrix windows (the 0.5.3 PCG when it fails); memoised level-independent work,
 #      ref_gap by an STRtree; on Linux one fork pool over the levels a request solves (TLSQ_PRIOR_WORKERS workers, default
-#      all CPUs; 1 = no pool). Final matrix within 1e-6 relative of 0.5.3.
+#      all CPUs; 1 = no pool; layouts under 12 conductors never fork). Final matrix within 1e-6 relative of 0.5.3.
 # (ii) "g60LU", Linux with a CUDA GPU (TLSQ_PRIOR_GPU=0 turns it off): windows meshed on forked CPU workers, dense fill and
 #      Cholesky (LU when indefinite) on the GPU up to 60,000 panels or what the device memory holds, one window on the device
 #      at a time per GPU (all processes); a window that runs out of device memory, or hits a CUDA error, is solved again by
@@ -1169,7 +1169,7 @@ def certificates(clear=True) -> list:
 # TLSQ_PRIOR_FAST=0 turns both off (the 0.5.3 solver).
 FAST = dict(cpu_indef=None, bpcg=False, refgap=False, memo=False, pool2=False, gpu=False, indef_min_n=2000, border_max=4000,
             indef_tol=1e-6, border_steps=10, refine_tol=1e-13, bpcg_tol=None, bpcg_rank=1e-10, pool_levels=(1.5, 3.0),
-            pool_workers=None, x_max=60000, gpu_min=2000, workers=None, rows=4096, dev="cuda")
+            pool_workers=None, pool_min_n=12, x_max=60000, gpu_min=2000, workers=None, rows=4096, dev="cuda")
 FAST_ARMS = {"eB": dict(cpu_indef="border", bpcg=True, refgap=True, memo=True, pool2=True),
              "g60LU": dict(gpu=True, x_max=60000, refgap=True, memo=True)}
 _FAST_MAIN = [0]
@@ -1536,7 +1536,9 @@ def _p2_start():
     K = len(L["cores"])
     nw = _pool_size(K * len(Ls))
     _P2["threads"] = max(1, STATE["cpus"] // nw)  # as the vendor pool: CPUs // workers threads per worker
-    fork = sys.platform.startswith("linux") and nw > 1
+    # small layouts stay in this process: forking costs more than their windows (Space, 2 CPUs: the 9-pad symmetric layout
+    # 0.21 -> 0.48 s with a pool, the 14-conductor lattice 5.50 -> 4.62 s)
+    fork = sys.platform.startswith("linux") and nw > 1 and len(L["conds"]) >= FAST["pool_min_n"]
     ex = ProcessPoolExecutor(nw, mp_context=get_context("fork"), initializer=_p2_init) if fork else _SerialEx()
     _count("p2_runs")
     _count("p2_prefetched", len(Ls) - 1)

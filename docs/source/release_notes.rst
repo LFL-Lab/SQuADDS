@@ -8,7 +8,8 @@ Release Notes
   dense windows of 2,000 panels or more are checked for indefiniteness before any factorisation, and an indefinite one is
   solved by a float32 Cholesky with a float64 Schur block and refinement. The H-matrix windows are solved by block PCG,
   falling back to the 0.5.3 PCG if it fails, and the work the mesh levels share is done once. On Linux the windows of the
-  levels a request solves run in one process pool; ``TLSQ_PRIOR_WORKERS`` sets its size, and 1 means no pool.
+  levels a request solves run in one process pool; ``TLSQ_PRIOR_WORKERS`` sets its size, and 1 means no pool
+  (layouts with fewer than 12 conductors run without one).
   The 100-qubit, 781-conductor chip takes 1.6 min instead of 3.2 min on an Apple M5 Pro laptop (18 threads, medians of 5
   and 3 runs: 95 s against 193 s). With the development version of the solver it took 19 min instead of 42 min on
   2 EPYC CPUs and 29 min instead of 62 min on 2 Xeon threads; small components changed little (0.98x to 1.3x), and one
