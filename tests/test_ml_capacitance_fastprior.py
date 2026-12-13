@@ -343,7 +343,9 @@ def test_gpu_lock_file_unwritable(monkeypatch, tmp_path):
     monkeypatch.setitem(fp.FAST, "dev", "cuda:0")
     for k, v in dict(fd=None, pid=0, held=False).items():
         monkeypatch.setitem(fp._GPU, k, v)
-    path = Path(fp._glock_path(0))
+    import torch
+
+    path = Path(fp._glock_path(fp._gpu_key(torch, 0)))
     assert path.parent == tmp_path and str(os.getuid()) in path.name
     path.touch()
     path.chmod(0o444)
@@ -922,3 +924,37 @@ def test_solver_name(monkeypatch):
         monkeypatch.setitem(fp.STATE, "fast", fast)
         monkeypatch.setitem(fp.STATE, "components", comps)
         assert paper._solver() == want
+
+
+def test_gpu_off_rest_on_workers(stack, monkeypatch):
+    """The device turned off during a level: that level's other windows go to new meshing workers (forked after, so they
+    solve every window by the CPU path), not one by one in this process."""
+    import concurrent.futures as cf
+    import multiprocessing
+
+    from squadds.ml.capacitance._core import fastprior_pkg as fp
+
+    runs = []
+
+    class Ex(fp._SerialEx):
+        def __init__(self, *a, **k):
+            runs.append([])
+
+        def submit(self, fn, *a):
+            runs[-1].append(a[0])
+            return super().submit(fn, *a)
+
+    monkeypatch.setattr(cf, "ProcessPoolExecutor", Ex)
+    monkeypatch.setattr(multiprocessing, "get_context", lambda *a: None)
+    monkeypatch.setattr(fp, "_can_fork", lambda nw, n: True)
+    monkeypatch.setattr(fp, "_prep", lambda j: ("done", j, (j, bool(fp._GPU["dead"]))))
+    monkeypatch.setattr(fp.F, "_LITE", dict(_lite_plan(), cores=[[1], [2], [3], [4]]))
+    monkeypatch.setitem(fp._GPU, "dead", False)
+    try:
+        out = [fp._g_lite_job(0), fp._g_lite_job(1)]
+        fp._GPU["dead"] = "CUDA solver off (test)"
+        out += [fp._g_lite_job(2), fp._g_lite_job(3)]
+    finally:
+        fp._g_drop()
+    assert runs == [[0, 1, 2, 3], [2, 3]]
+    assert out == [(0, False), (1, False), (2, True), (3, True)]

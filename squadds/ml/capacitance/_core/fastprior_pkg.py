@@ -2015,8 +2015,8 @@ def _g_primed_job(k, metals, halo, args, mesh, near=None):
 
 
 def _prep(k):
-    """Worker: window k built and meshed as the window job's first attempt; windows outside [gpu_min, x_max] panels are solved
-    here by the CPU path."""
+    """Worker: window k built and meshed as the window job's first attempt; windows outside [gpu_min, x_max] panels (all of
+    them once the device is off) are solved here by the CPU path."""
     import shapely
     L = F._LITE
     t0 = time.perf_counter()
@@ -2033,7 +2033,7 @@ def _prep(k):
     t_mesh = time.perf_counter() - t1
     n = len(mesh[0])
     args = (float(h), float(budget), int(len(core)), tuple(L["levels"]))
-    if FAST["gpu_min"] <= n <= FAST["x_max"]:
+    if not _GPU["dead"] and FAST["gpu_min"] <= n <= FAST["x_max"]:
         t2 = time.perf_counter()
         near = P._near_pairs(mesh[0], mesh[1].max(1))
         return "mesh", k, metals, halo, args, mesh, t_build, t_mesh + (time.perf_counter() - t2), near
@@ -2058,21 +2058,22 @@ def _g_lite_job(k):
     from multiprocessing import get_context
     key = _plan_key(F._LITE) + (F._LITE["h"],)
     K = len(F._LITE["cores"])
-    if k == 0 or _RUN.get("key") != key:
+    if k == 0 or _RUN.get("key") != key or (_GPU["dead"] and _RUN.get("dead") is False):
+        rest = k != 0 and _RUN.get("key") == key  # the device went off during this level: its other windows on the workers
         _g_drop()
-        nw = _pool_size(K, max(1, STATE["cpus"] - 1))
-        if k != 0 or not _can_fork(nw, len(F._LITE["conds"])):  # no run of this plan (or no pool): the installed job
+        nw = _pool_size(K - k, max(1, STATE["cpus"] - 1))
+        if (k != 0 and not rest) or not _can_fork(nw, len(F._LITE["conds"])):  # no run of this plan (or no pool): here
             return _FPREV["lite_job"](k)
         ex = None
         try:
             ex = ProcessPoolExecutor(nw, mp_context=get_context("fork"), initializer=_fast_child_init)
-            fut = {j: ex.submit(_prep, j) for j in range(K)}
+            fut = {j: ex.submit(_prep, j) for j in range(k, K)}
         except Exception:  # noqa: BLE001  (no pool: a fork refused for memory or processes) every window in this process
             _count("pool_fallback")
             if ex is not None:
                 ex.shutdown(wait=False, cancel_futures=True)
             return _FPREV["lite_job"](k)
-        _RUN.update(ex=ex, K=K, key=key, fut=fut)
+        _RUN.update(ex=ex, K=K, key=key, fut=fut, dead=bool(_GPU["dead"]))
     try:
         r = _RUN["fut"].pop(k).result()
     except Exception:  # noqa: BLE001  (the pool broke: a worker killed, out of memory) this window and the rest here
