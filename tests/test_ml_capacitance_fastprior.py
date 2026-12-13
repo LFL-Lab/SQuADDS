@@ -988,6 +988,7 @@ def test_avail_bytes_nested_cgroup(monkeypatch, v):
     }
 
     def fake_open(p, *a, **k):
+        p = p.replace("\\", "/")  # os.path.join on Windows
         if p in fs:
             return io.StringIO(fs[p])
         raise FileNotFoundError(p)
