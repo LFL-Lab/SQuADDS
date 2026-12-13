@@ -2043,6 +2043,11 @@ def _prep(k):
     return "done", k, out
 
 
+def _g_child_init(threads):
+    _fast_child_init()
+    _set_threads(threads)
+
+
 def _g_drop():
     if _RUN:
         _RUN["ex"].shutdown(wait=False, cancel_futures=True)
@@ -2066,7 +2071,8 @@ def _g_lite_job(k):
             return _FPREV["lite_job"](k)
         ex = None
         try:
-            ex = ProcessPoolExecutor(nw, mp_context=get_context("fork"), initializer=_fast_child_init)
+            t = max(1, STATE["cpus"] // nw) if _GPU["dead"] else 1  # workers that solve: CPUs // workers threads each
+            ex = ProcessPoolExecutor(nw, mp_context=get_context("fork"), initializer=_g_child_init, initargs=(t,))
             fut = {j: ex.submit(_prep, j) for j in range(k, K)}
         except Exception:  # noqa: BLE001  (no pool: a fork refused for memory or processes) every window in this process
             _count("pool_fallback")
