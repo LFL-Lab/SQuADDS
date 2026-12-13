@@ -6,10 +6,11 @@ a 2 x 2 crop of the 100-qubit chip (k2) and a 4-fold symmetric 9-pad layout (fou
 
 Parity (integration: needs QCap). G1 = max relative change over the entries of 0.1 fF or more.
 - In this process, ``TLSQ_PRIOR_FAST=0`` (the 0.5.3 solver) against the CPU solver (eB): G1 <= 1e-6.
-- Against the stored 0.5.3 matrices: 1e-6 on the reference machine; elsewhere TOL_OTHER_MACHINE, set from the largest
-  difference measured on the CI runners (Linux x86, macOS arm64, Windows x86; printed by this test). It comes from the
-  platform (BLAS, libm), not from the fast solver: the 0.5.3 solver on the same runner differs from the stored matrices by
-  the same amount, and both are checked.
+- Against the stored 0.5.3 matrices (both the 0.5.3 solver and eB run here): 1e-6 on macOS arm64 (measured at most 2.5e-7
+  on the CI runner, an M1); 2e-3 elsewhere, twice the largest difference measured on the CI runners (1.01e-3 on lattice_9q,
+  MAE 2.3e-4 fF, RMSE 8.3e-4 fF, Linux x86 and Windows x86, 2026-12-12). That difference is the platform's (the 0.5.3
+  solver on the same runner differs from the stored matrices by the same amount), not the fast solver's: the in-process
+  check above holds it to 1e-6.
 - CUDA (Linux): the GPU solver (g60LU, the default there) against both the 0.5.3 CPU solver and 0.5.3's own default on that
   host (its gpu component): G1 <= 3e-6. The GPU tolerance is wider because its measured margin is thin (2.67e-6 on the
   global-solve comparison during development). A window that runs out of device memory is solved again on the CPU.
@@ -26,6 +27,7 @@ the window pool size, the GPU warm-up unwind and install / uninstall symmetry.""
 from __future__ import annotations
 
 import json
+import platform
 import sys
 import time
 from pathlib import Path
@@ -37,7 +39,8 @@ DATA = Path(__file__).parent / "data" / "capml" / "fastprior"
 REF = json.loads((DATA / "reference.json").read_text(encoding="utf-8"))
 MATS = np.load(DATA / "reference.npz")
 LAYOUTS = sorted(REF["layouts"])
-TOL_CPU, TOL_GPU, TOL_OTHER_MACHINE = 1e-6, 3e-6, 1e-6
+TOL_CPU, TOL_GPU = 1e-6, 3e-6
+TOL_STORED = 1e-6 if (sys.platform == "darwin" and platform.machine() == "arm64") else 2e-3
 SPEED_LAYOUTS = ["lattice_1q", "shielded_concentric"]
 PATHS = {
     "lattice_1q": ("detect", "indef", "border"),
@@ -115,14 +118,12 @@ def test_fast_prior_cpu(qcap, monkeypatch, name):
     assert (arm_a, arm_i) == (None, "eB")
     assert (ra.prior_stack["solver"], ri.prior_stack["solver"]) == ("0.5.3", "eB")
     ref = MATS[name]
-    here = machine() == REF["machine"]
     print(
         f"fast prior parity {name} (N {len(a)}, {machine()}): eB vs 0.5.3 solver here {_err(a, i)}; "
         f"vs stored 0.5.3: 0.5.3 solver {_err(ref, a)}, eB {_err(ref, i)}"
     )
     assert g1(a, i) <= TOL_CPU, name
-    assert a.shape == ref.shape and g1(ref, i) <= (TOL_CPU if here else TOL_OTHER_MACHINE), name
-    assert g1(ref, a) <= (TOL_CPU if here else TOL_OTHER_MACHINE), name
+    assert a.shape == ref.shape and g1(ref, i) <= TOL_STORED and g1(ref, a) <= TOL_STORED, name
 
 
 @pytest.mark.integration

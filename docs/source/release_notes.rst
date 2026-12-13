@@ -4,19 +4,28 @@ Release Notes
 0.5.4 (2026-12-12)
 ------------------
 
-- QCap's thin-film physics prior is solved faster, by default. Indefinite windows are found before any factorisation and
-  solved by a float32 Cholesky with a float64 Schur block and refinement, the H-matrix windows by block PCG, the work the two
-  mesh levels share is done once, and the windows of both levels run in one process pool. The 100-qubit, 781-conductor chip
-  takes 1.8 min instead of 3.4 min on an Apple M5 Pro laptop (18 threads), 19 min instead of 42 min on 2 EPYC CPUs and
-  29 min instead of 62 min on 2 Xeon threads. Small components change little (0.98x to 1.3x), and one mid-size layout got
-  slower: the 35-conductor grid, 0.85x on a 32-CPU GH200 node. No entry of the final matrix
-  of 0.1 fF or more moves by more than 1e-6 relative (measured at most 2.9e-7, 3.1e-5 fF; 98 % of the 5,902 test layouts
-  are bit-identical), so the errors against Q3D are unchanged. ``TLSQ_PRIOR_FAST=0`` restores the previous solver.
-- Optional GPU solver: with ``TLSQ_PRIOR_GPU=1`` on a Linux machine with a CUDA GPU, the windows are meshed on
-  CPU workers and filled and factorised on the GPU (dense up to 60,000 panels). On a GH200 node the chip takes 1.1 min
-  instead of 2.6 min. Its parity tolerance is 3e-6 relative, not 1e-6: on the windowed prior it measured at most 9.95e-7,
-  and on the global-solve comparison 2.67e-6 (9.8e-4 fF). The errors against Q3D are unchanged. Without the variable a
-  CUDA machine runs the CPU solver.
+- QCap's thin-film physics prior is solved faster, by default. On a CPU (macOS, Windows, and Linux without a CUDA GPU),
+  dense windows of 2,000 panels or more are checked for indefiniteness before any factorisation, and an indefinite one is
+  solved by a float32 Cholesky with a float64 Schur block and refinement. The H-matrix windows are solved by block PCG,
+  falling back to the 0.5.3 PCG if it fails, and the work the mesh levels share is done once. On Linux the windows of the
+  levels a request solves run in one process pool; ``TLSQ_PRIOR_WORKERS`` sets its size, and 1 means no pool.
+  The 100-qubit, 781-conductor chip takes 1.6 min instead of 3.2 min on an Apple M5 Pro laptop (18 threads, medians of 5
+  and 3 runs: 95 s against 193 s). With the development version of the solver it took 19 min instead of 42 min on
+  2 EPYC CPUs and 29 min instead of 62 min on 2 Xeon threads; small components changed little (0.98x to 1.3x), and one
+  mid-size layout got slower: the 35-conductor grid, 0.85x with the CPU solver on 32 CPUs of a GH200 node.
+  No entry of the final matrix of 0.1 fF or more moves by more than 1e-6 relative from 0.5.3. On the laptop chip the
+  largest change is 2.1e-7 (MAE 2.2e-8 fF, RMSE 4.5e-7 fF), so the errors against Q3D are unchanged.
+  ``TLSQ_PRIOR_FAST=0`` restores the 0.5.3 solver.
+- On Linux with a CUDA GPU, the GPU solver is on by default. The windows are meshed on CPU workers and filled and
+  factorised on the GPU: dense up to 60,000 panels or as many as the device memory holds, one window at a time per GPU.
+  A window that runs out of device memory, or hits a CUDA error, is solved again on the CPU. On a GH200 node the chip
+  takes 1.0 min instead of 5.2 min with 0.5.3 (32 CPUs, through ``CapacitancePredictor``, medians of 3 and 2 runs:
+  62.6 s against 314 s; the paper's pipeline, which overlaps the embedding with the prior, goes from 2.6 to 1.1 min).
+  The mid-size layouts then run their two prior levels in one process instead of two level workers (35 conductors: 8.5 s
+  to 5.9 s). Its parity tolerance is 3e-6 relative, not 1e-6. Measured on the GH200 it is bit-identical to 0.5.3's own
+  default there (0.5.3's GPU component), and at most 5.9e-7 from 0.5.3 with the GPU hidden (the chip: MAE 4.3e-7 fF,
+  RMSE 2.9e-6 fF). The errors against Q3D are unchanged. ``TLSQ_PRIOR_GPU=0`` turns it off (the CPU solver).
+- The result's ``prior_stack`` records the solver: ``"solver"`` is ``"eB"`` (CPU), ``"g60LU"`` (GPU) or ``"0.5.3"``.
 
 0.5.3 (2026-11-19)
 ------------------
