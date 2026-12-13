@@ -21,14 +21,17 @@ Speed: on two layouts with a reliable gain, the best of 6 predictions with the f
 of 6 without it (blocks of 3 in the order without, with, with, without). The bound is loose on purpose (shared runners);
 the measured ratio is printed.
 
-Unit tests (no model): the arm switch, memo keys, the block PCG and its fallback, the bordered solve, the prefetch runs,
-the window pool size, the GPU warm-up unwind and install / uninstall symmetry."""
+Unit tests (no model): the arm switch, memo keys, the block PCG, its iteration cap and fallback, the bordered solve, the
+prefetch runs, the window pool size, no pool in daemonic processes, the GPU warm-up unwind (to the exact CPU solver), the
+GPU lock file, the GPU window memo and install / uninstall symmetry."""
 
 from __future__ import annotations
 
 import json
+import os
 import platform
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -244,6 +247,12 @@ def test_fast_prior_switch(monkeypatch):
     assert fp.fast_arm() == ("g60LU" if sys.platform.startswith("linux") else "eB")
     monkeypatch.setenv("TLSQ_PRIOR_GPU", "0")
     assert fp.fast_arm() == "eB"
+    for off in ("false", "No", " OFF "):
+        monkeypatch.setenv("TLSQ_PRIOR_GPU", off)
+        assert fp.fast_arm() == "eB"
+        monkeypatch.setenv("TLSQ_PRIOR_FAST", off)
+        assert fp.fast_arm() is None
+        monkeypatch.setenv("TLSQ_PRIOR_FAST", "1")
 
 
 def test_install_uninstall_symmetric(monkeypatch):
@@ -290,6 +299,153 @@ def test_gpu_warmup_failure_unwinds(monkeypatch):
         assert fp._P2["job"] is not fp._p2_lite_job and "lite_window" not in fp._FPREV
     A._teardown()
     assert [k for k, v in s0.items() if _snapshot().get(k) != v] == []
+
+
+def test_gpu_warmup_failure_cpu_solver(monkeypatch):
+    """Linux + CUDA (0.5.3's gpu component on) whose GPU solver fails to start: exactly the CPU solver, with the frozen dense
+    size and the CPU assembly, not 0.5.3's gpu component under it."""
+    pytest.importorskip("shapely")
+    from squadds.ml.capacitance._core import api as A
+    from squadds.ml.capacitance._core import fastprior_pkg as fp
+    from squadds.ml.capacitance._core._tlsq.embed import proxy as P
+    from squadds.ml.capacitance.models import MANIFEST
+
+    def boom():
+        raise RuntimeError("CUDA error: simulated warm-up failure")
+
+    A._teardown()
+    s0 = _snapshot()
+    monkeypatch.setenv("TLSQ_PRIOR_FAST", "1")
+    monkeypatch.setattr(fp, "fast_arm", lambda: "g60LU")
+    monkeypatch.setattr(fp, "_gpu_available", lambda: True)
+    monkeypatch.setattr(fp, "_g_warm", boom)
+    try:
+        A.set_prior_stack(MANIFEST["prior_stacks"]["corrected"], 2)
+        assert fp.STATE["fast"] == "eB" and fp.STATE["fast_note"].startswith("CUDA solver off")
+        assert P.DENSE_MAX == fp.FROZEN_DENSE_MAX and P._assemble is fp._ORIG["assemble"]
+        assert not fp.STATE["gpu"] and "gpu" not in fp.status()["components"]
+    finally:
+        A._teardown()
+    assert [k for k, v in s0.items() if _snapshot().get(k) != v] == []
+
+
+def test_gpu_lock_file_unwritable(monkeypatch, tmp_path):
+    """The lock file is per user; one that cannot be opened (read-only, another user's) means no lock, not a failed window."""
+    pytest.importorskip("fcntl")
+    pytest.importorskip("torch")
+    from squadds.ml.capacitance._core import fastprior_pkg as fp
+
+    if os.geteuid() == 0:
+        pytest.skip("root opens read-only files")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setitem(fp.FAST, "dev", "cuda:0")
+    for k, v in dict(fd=None, pid=0, held=False).items():
+        monkeypatch.setitem(fp._GPU, k, v)
+    path = Path(fp._glock_path(0))
+    assert path.parent == tmp_path and str(os.getuid()) in path.name
+    path.touch()
+    path.chmod(0o444)
+    fp._glock()
+    assert fp._GPU["held"] and fp._GPU["fd"] is None
+    fp._gunlock()
+    assert not fp._GPU["held"]
+    path.chmod(0o644)
+    fp._GPU["pid"] = 0
+    fp._glock()
+    try:
+        assert fp._GPU["held"] and fp._GPU["fd"] is not None
+    finally:
+        fp._gunlock()
+        fp._GPU["fd"].close()
+
+
+def test_gpu_window_memo_scoped(stack, monkeypatch):
+    """The GPU arm's prepared window is served only to its own job and layout: an interrupted job leaves nothing behind, and
+    another layout with the same core indices builds its own window."""
+    from squadds.ml.capacitance._core import fastprior_pkg as fp
+
+    F = fp.F
+
+    def boom(k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(F, "_LITE", dict(G=object(), conds=[object(), object()], cores=[[0, 1]]))
+    monkeypatch.setitem(fp._FPREV, "lite_window", lambda G, conds, core, *a, **k: ("built", G))
+    monkeypatch.setitem(fp._FPREV, "lite_job", boom)
+    with pytest.raises(KeyboardInterrupt):
+        fp._g_primed_job(0, ["metals A"], "halo A", (1.0,), ("c A", "wh A"), (np.zeros(0), np.zeros(0)))
+    assert not (fp._MEMO_WIN or fp._MEMO_MESH or fp._NEAR) and fp._CUR[0] is None
+    G_b, seen = object(), {}
+
+    def job(k):
+        L = F._LITE
+        seen["a"] = fp._g_lite_window(L["G"], L["conds"], L["cores"][k])
+        seen["b"] = fp._g_lite_window(G_b, [object(), object()], L["cores"][k])
+        seen["c"] = fp._g_lite_window(L["G"], list(reversed(L["conds"])), L["cores"][k])
+        return "out"
+
+    metals = ["metals A"]
+    monkeypatch.setitem(fp._FPREV, "lite_job", job)
+    assert fp._g_primed_job(0, metals, "halo A", (1.0,), ("mesh A",)) == "out"
+    assert seen["a"] == (metals, "halo A") and seen["b"] == ("built", G_b) and seen["c"] == ("built", F._LITE["G"])
+    assert not fp._MEMO_WIN and not fp._MEMO_MESH
+    fp._MEMO_WIN[(0,)] = fp._MEMO_MESH[0] = fp._NEAR[0] = 1
+    fp._g_drop()
+    assert not (fp._MEMO_WIN or fp._MEMO_MESH or fp._NEAR)
+
+
+def _plain_job(k):
+    from squadds.ml.capacitance._core import fastprior_pkg as fp
+
+    return k, fp.F._LITE["h"]
+
+
+def _daemon_windows(_):
+    """In a daemonic pool worker: install the stack here, then run a 12-conductor plan's windows with a pool of 2."""
+    from squadds.ml.capacitance._core import api as A
+    from squadds.ml.capacitance._core import fastprior_pkg as fp
+    from squadds.ml.capacitance.models import MANIFEST
+
+    A._teardown()
+    A.set_prior_stack(MANIFEST["prior_stacks"]["corrected"], 2)
+    try:
+        F = fp.F
+        F._LITE = dict(
+            G=object(),
+            conds=[object() for _ in range(12)],
+            gap=1.0,
+            R_g=3.0,
+            margin=1.0,
+            budget=1e4,
+            eps_r=11.45,
+            fill_um=1.0,
+            levels=(),
+            cores=[[1], [2]],
+            h=1.0 / 1.5,
+        )
+        fp.FAST["pool_workers"] = 2
+        fp._P2["job"] = _plain_job
+        with fp.levels((1.5,)):
+            cpu = [F._lite_job(k) for k in range(2)]
+        fp._FPREV["lite_job"] = _plain_job
+        gpu = fp._g_lite_job(0)
+        return cpu, gpu
+    finally:
+        A._teardown()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the window pools fork on Linux only")
+def test_no_window_pool_in_daemon(monkeypatch):
+    """A daemonic process (a multiprocessing.Pool worker) cannot have children: its windows run in that process."""
+    pytest.importorskip("shapely")
+    import multiprocessing as mp
+
+    monkeypatch.setenv("TLSQ_PRIOR_FAST", "1")
+    monkeypatch.setenv("TLSQ_PRIOR_GPU", "0")
+    monkeypatch.delenv("TLSQ_PRIOR_WORKERS", raising=False)
+    with mp.get_context("fork").Pool(1) as pool:
+        cpu, gpu = pool.map(_daemon_windows, [0])[0]
+    assert cpu == [(0, 1.0 / 1.5), (1, 1.0 / 1.5)] and gpu == (0, 1.0 / 1.5)
 
 
 def test_memo_keys_every_conductor(stack):
@@ -351,6 +507,21 @@ def test_block_pcg_failure_falls_back(stack, monkeypatch):
     Q = P.mom_solve_fast(c, wh, o, 3, 11.45)
     assert fp.FAST_STATS["bpcg_fallback"] == s0 + 1
     assert np.array_equal(Q, fp._FPREV["mom_fast"](c, wh, o, 3, 11.45, None))
+
+
+def test_block_pcg_iteration_cap(stack, monkeypatch):
+    """Block PCG stops at 0.5.3's PCG iteration limit (HMAT maxit); a window that needs more goes to the 0.5.3 PCG, which
+    rejects it as 0.5.3 does."""
+    from squadds.ml.capacitance._core import fastprior_pkg as fp
+    from squadds.ml.capacitance._core._tlsq.embed import proxy as P
+
+    c, wh, o = _panels()
+    monkeypatch.setitem(P.HMAT, "maxit", 2)
+    monkeypatch.setattr(P, "DENSE_MAX", 100)
+    s0 = fp.FAST_STATS["bpcg_fallback"]
+    with pytest.raises(np.linalg.LinAlgError):
+        P.mom_solve_fast(c, wh, o, 3, 11.45)
+    assert fp.FAST_STATS["bpcg_fallback"] == s0 + 1
 
 
 def test_border_solve_indefinite():
@@ -436,5 +607,7 @@ def test_pool_workers(monkeypatch):
             A._teardown()
             A.set_prior_stack(MANIFEST["prior_stacks"]["corrected"], 2)
             assert fp._pool_size(8) == want
+        assert not fp._can_fork(4, 11) and not fp._can_fork(1, 40)  # fewer than 12 conductors, or one worker: no pool
+        assert fp._can_fork(4, 12) == sys.platform.startswith("linux")
     finally:
         A._teardown()
