@@ -295,9 +295,10 @@ def test_gpu_warmup_failure_unwinds(monkeypatch):
     monkeypatch.setattr(fp, "fast_arm", lambda: "g60LU")
     monkeypatch.setattr(fp, "_gpu_available", lambda: False)
     monkeypatch.setattr(fp, "_g_warm", boom)
+    monkeypatch.setitem(fp._GPU, "dead", False)
     for threads in (2, 3):  # a second install (new key) must not wrap the first one's patches
         A.set_prior_stack(MANIFEST["prior_stacks"]["corrected"], threads)
-        assert fp.STATE["fast"] == "eB" and fp.STATE["fast_note"].startswith("CUDA solver off")
+        assert fp.STATE["fast"] == "eB" and fp.STATE["fast_note"].startswith("CUDA solver off") and fp._GPU["dead"]
         assert fp._P2["job"] is not fp._p2_lite_job and "lite_window" not in fp._FPREV
     A._teardown()
     assert [k for k, v in s0.items() if _snapshot().get(k) != v] == []
@@ -321,6 +322,7 @@ def test_gpu_warmup_failure_cpu_solver(monkeypatch):
     monkeypatch.setattr(fp, "fast_arm", lambda: "g60LU")
     monkeypatch.setattr(fp, "_gpu_available", lambda: True)
     monkeypatch.setattr(fp, "_g_warm", boom)
+    monkeypatch.setitem(fp._GPU, "dead", False)
     try:
         A.set_prior_stack(MANIFEST["prior_stacks"]["corrected"], 2)
         assert fp.STATE["fast"] == "eB" and fp.STATE["fast_note"].startswith("CUDA solver off")
@@ -890,6 +892,149 @@ def test_gpu_not_positive_definite_frees(fake_cuda, monkeypatch):
         assert (A.t is None) == free and fp._GPU["held"] != free
 
 
+def test_gpu_large_indefinite_refines(fake_cuda, monkeypatch):
+    """A device Cholesky that fails above 12,000 panels raises (the window is refined, as 0.5.3's GPU solve) and frees the
+    matrix and the lock; at 12,000 or fewer the window is solved by the LU."""
+    import types
+
+    from squadds.ml.capacitance._core import fastprior_pkg as fp
+
+    T = fake_cuda["torch"]
+    T.as_tensor, T.float64 = (lambda x, **k: x), None
+    T.linalg = types.SimpleNamespace(cholesky_ex=lambda t: (object(), 1))
+    T.backends = types.SimpleNamespace(cuda=types.SimpleNamespace(preferred_linalg_library=lambda *a: "default"))
+    monkeypatch.setattr(fp, "indef_solve", lambda A, B: "lu")
+    for n in (fp.FROZEN_DENSE_MAX + 1, fp.FROZEN_DENSE_MAX):
+        fp._GPU["held"] = True
+        A = fp._GDev(types.SimpleNamespace(device="cpu"), n)
+        if n > fp.FROZEN_DENSE_MAX:
+            with pytest.raises(np.linalg.LinAlgError):
+                fp._g_sym_solve(A, np.ones((4, 1)))
+            assert A.t is None and not fp._GPU["held"]
+        else:
+            assert fp._g_sym_solve(A, np.ones((4, 1))) == "lu"
+
+
+def test_gpu_lock_bounded_and_not_inherited(monkeypatch, tmp_path):
+    """A GPU lock held elsewhere past FAST['lock_wait'] lets the window go ahead without it (counted); a forked child
+    closes its copy of the lock file, so a worker that outlives its parent never holds the device lock."""
+    fcntl = pytest.importorskip("fcntl")
+    torch = pytest.importorskip("torch")
+    from squadds.ml.capacitance._core import fastprior_pkg as fp
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setitem(fp.FAST, "dev", "cuda:0")
+    monkeypatch.setitem(fp.FAST, "lock_wait", 0.3)
+    for k, v in dict(fd=None, pid=0, held=False).items():
+        monkeypatch.setitem(fp._GPU, k, v)
+    other = open(fp._glock_path(fp._gpu_key(torch, 0)), "a")
+    fcntl.flock(other, fcntl.LOCK_EX)
+    s0 = fp.FAST_STATS["gpu_nolock"]
+    t = time.perf_counter()
+    fp._glock()
+    assert fp._GPU["held"] and 0.3 <= time.perf_counter() - t < 10 and fp.FAST_STATS["gpu_nolock"] == s0 + 1
+    fp._gunlock()
+    fcntl.flock(other, fcntl.LOCK_UN)
+    try:
+        fp._glock()
+        assert fp._GPU["held"] and fp.FAST_STATS["gpu_nolock"] == s0 + 1
+        if sys.platform.startswith("linux"):  # where the fast solver forks workers
+            no = fp._GPU["fd"].fileno()
+            pid = os.fork()
+            if pid == 0:
+                ok = fp._GPU["fd"] is None and not fp._GPU["held"] and fp._GPU["pid"] == 0
+                try:
+                    os.fstat(no)
+                    ok = False
+                except OSError:
+                    pass
+                os._exit(0 if ok else 1)
+            assert os.waitpid(pid, 0)[1] == 0
+            with pytest.raises(BlockingIOError):  # the parent still holds the lock
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        fp._gunlock()
+        fp._GPU["fd"].close()
+        other.close()
+
+
+@pytest.mark.parametrize("v", [2, 1])
+def test_avail_bytes_nested_cgroup(monkeypatch, v):
+    """Free memory under a limit set on an ancestor cgroup (a Slurm job's limit above the task's own cgroup), v2 and v1."""
+    import io
+
+    from squadds.ml.capacitance._core import fastprior_pkg as fp
+
+    gib = 1 << 30
+    leaf = "/system.slice/slurmstepd.scope/job_1/step_0/user/task_0"
+    if v == 2:
+        root, lim, use, line, none = "/sys/fs/cgroup", "memory.max", "memory.current", f"0::{leaf}", "max"
+    else:
+        root, lim, use, line = (
+            "/sys/fs/cgroup/memory",
+            "memory.limit_in_bytes",
+            "memory.usage_in_bytes",
+            f"5:memory:{leaf}",
+        )
+        none = "9223372036854771712"
+    job = root + "/system.slice/slurmstepd.scope/job_1"
+    fs = {
+        "/proc/meminfo": f"MemAvailable: {200 * gib // 1024} kB\n",
+        "/proc/self/cgroup": line + "\n",
+        f"{root}{leaf}/{lim}": none + "\n",
+        f"{root}{leaf}/{use}": f"{gib}\n",
+        f"{job}/{lim}": f"{8 * gib}\n",
+        f"{job}/{use}": f"{gib}\n",
+    }
+
+    def fake_open(p, *a, **k):
+        if p in fs:
+            return io.StringIO(fs[p])
+        raise FileNotFoundError(p)
+
+    monkeypatch.setattr(fp, "open", fake_open, raising=False)
+    assert fp._avail_bytes() == 7 * gib
+
+
+def test_fork_threads(monkeypatch):
+    """Forked workers keep CPUs // workers BLAS threads only when every loaded BLAS is fork-safe; else one thread each."""
+    threadpoolctl = pytest.importorskip("threadpoolctl")
+    from squadds.ml.capacitance._core import fastprior_pkg as fp
+
+    blas = dict(user_api="blas", internal_api="openblas")
+    for info, want in (
+        ([dict(blas, threading_layer="pthreads")], 4),
+        ([dict(blas, threading_layer="openmp")], 1),
+        ([dict(blas, internal_api="mkl", threading_layer="gnu")], 1),
+        ([dict(blas, internal_api="mkl", threading_layer="intel"), dict(user_api="openmp", internal_api="openmp")], 4),
+        ([dict(blas, threading_layer="pthreads"), dict(blas, threading_layer="openmp")], 1),
+        ([], 1),
+    ):
+        monkeypatch.setattr(threadpoolctl, "threadpool_info", lambda i=info: i)
+        assert fp._fork_threads(4) == want
+    assert fp._fork_threads(1) == 1
+
+
+def test_block_pcg_every_metal(stack, monkeypatch):
+    """The H-matrix window solve converges every metal's column, as 0.5.3's PCG (not only the core ones)."""
+    from squadds.ml.capacitance._core import fastprior_pkg as fp
+    from squadds.ml.capacitance._core._tlsq.embed import proxy as P
+
+    seen = []
+
+    def bp(c, wh, o, n, eps_r, cols):
+        seen.append(list(cols))
+        return np.tile(np.arange(n, dtype=float), (len(c), 1))
+
+    monkeypatch.setattr(fp, "block_pcg", bp)
+    monkeypatch.setattr(P, "DENSE_MAX", 2)
+    monkeypatch.setitem(fp.STATE, "components", tuple(fp.STATE["components"]) + ("compiled",))
+    monkeypatch.setitem(fp.FAST, "bpcg", True)
+    o = np.array([0, 1, 2, 3, 3])
+    R = fp._pv2_solve(np.zeros((5, 2)), np.ones((5, 2)), o, [None] * 4, np.array([1, 2]), 11.45, False)
+    assert seen == [[0, 1, 2, 3]] and R[:, 3].tolist() == [2.0, 4.0]
+
+
 def test_gpu_lock_per_device():
     """The GPU lock is keyed by the device UUID (else its index): processes on different GPUs do not wait for each other."""
     import types
@@ -920,10 +1065,23 @@ def test_solver_name(monkeypatch):
         ("eB", ("fv",), "eB"),
         (None, ("fv", "compiled", "ritz"), "certified"),
         (None, ("fv",), "0.5.3"),
+        ("g60LU", ("fv",), "g60LU"),
     ):
         monkeypatch.setitem(fp.STATE, "fast", fast)
         monkeypatch.setitem(fp.STATE, "components", comps)
         assert paper._solver() == want
+    monkeypatch.setitem(fp._GPU, "dead", "CUDA solver off (test)")  # the request in which the GPU failed
+    assert paper._solver() == "g60LU->cpu"
+
+
+def test_spawn_after_cuda_error(monkeypatch):
+    """Workers spawned after a CUDA error turned the GPU solver off start with TLSQ_PRIOR_GPU=0 (no GPU retry there)."""
+    from squadds.ml.capacitance._core import _spawn
+    from squadds.ml.capacitance._core import fastprior_pkg as fp
+
+    for dead, env in ((False, {}), ("CUDA solver off (test)", {"TLSQ_PRIOR_GPU": "0"})):
+        monkeypatch.setitem(fp._GPU, "dead", dead)
+        assert f"os.environ.update({env!r})" in _spawn.boot(len, [])[1][0]
 
 
 def test_gpu_off_rest_on_workers(stack, monkeypatch):
