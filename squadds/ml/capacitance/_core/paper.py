@@ -261,9 +261,10 @@ def solve_levels(sc, levels, threads=2, stack=None) -> tuple[dict, dict]:
 
 
 def _solver() -> str:
-    """The window solver of the installed prior stack: 'eB' (fast CPU), 'g60LU' (fast CUDA) or '0.5.3'."""
+    """The window solver of the installed prior stack: 'eB' (fast CPU), 'g60LU' (fast CUDA), 'certified' (Ritz) or '0.5.3'."""
     from . import fastprior_pkg
-    return fastprior_pkg.STATE.get("fast") or "0.5.3"
+    S = fastprior_pkg.STATE
+    return S.get("fast") or ("certified" if "ritz" in (S.get("components") or ()) else "0.5.3")
 
 
 def _solve_levels(sc, levels, threads, eps_r, t_um) -> tuple[dict, dict]:

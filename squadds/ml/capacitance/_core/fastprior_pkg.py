@@ -1161,11 +1161,14 @@ def certificates(clear=True) -> list:
 #      indefiniteness from the overlap block, an indefinite one solved by a float32 Cholesky + float64 Schur block +
 #      refinement; block PCG for the H-matrix windows (the 0.5.3 PCG when it fails); memoised level-independent work,
 #      ref_gap by an STRtree; on Linux one fork pool over the levels a request solves (TLSQ_PRIOR_WORKERS workers, default
-#      all CPUs; 1 = no pool; layouts under 12 conductors never fork). Final matrix within 1e-6 relative of 0.5.3.
+#      all CPUs, fewer if the free memory does not hold one 12,000-panel window per worker; 1 = no pool; layouts under 12
+#      conductors never fork; a pool that cannot start or breaks: the windows in this process). Final matrix within 1e-6
+#      relative of 0.5.3 (entries of 0.1 fF or more).
 # (ii) "g60LU", Linux with a CUDA GPU (TLSQ_PRIOR_GPU=0 turns it off): windows meshed on forked CPU workers, dense fill and
 #      Cholesky (LU when indefinite) on the GPU up to 60,000 panels or what the device memory holds, one window on the device
 #      at a time per GPU (all of a user's processes); a window that runs out of device memory, or hits a CUDA error, is
-#      solved again by the CPU path. Within 3e-6 relative.
+#      solved again by the CPU path (any CUDA error but out-of-memory: the CPU path for the rest of the process). Within
+#      3e-6 relative.
 # TLSQ_PRIOR_FAST=0 turns both off (the 0.5.3 solver).
 FAST = dict(cpu_indef=None, bpcg=False, refgap=False, memo=False, pool2=False, gpu=False, indef_min_n=2000, border_max=4000,
             indef_tol=1e-6, border_steps=10, refine_tol=1e-13, bpcg_tol=None, bpcg_rank=1e-10, pool_levels=(1.5, 3.0),
@@ -1175,7 +1178,7 @@ FAST_ARMS = {"eB": dict(cpu_indef="border", bpcg=True, refgap=True, memo=True, p
 _FAST_MAIN = [0]
 _FPREV: dict = {}
 FAST_STATS = dict(detect=0, indef=0, border=0, border_ldl=0, bpcg=0, bpcg_fallback=0, p2_runs=0, p2_prefetched=0, p2_failed=0, p2_dropped=0,
-                  gpu_windows=0, gpu_fallback=0)
+                  pool_fallback=0, gpu_windows=0, gpu_fallback=0, gpu_off=0)
 
 
 def _count(k, n=1):
@@ -1188,10 +1191,11 @@ def _env_off(name) -> bool:
 
 def fast_arm():
     """The fast solver this process installs: None (TLSQ_PRIOR_FAST=0: 0.5.3), 'g60LU' (Linux with CUDA, unless
-    TLSQ_PRIOR_GPU=0), else 'eB'. 0, false, no and off (any case) all turn a switch off."""
+    TLSQ_PRIOR_GPU=0 or a CUDA error turned the device off in this process), else 'eB'. 0, false, no and off (any case) all
+    turn a switch off."""
     if _env_off("TLSQ_PRIOR_FAST"):
         return None
-    if not _env_off("TLSQ_PRIOR_GPU") and sys.platform.startswith("linux") and _gpu_available():
+    if not _env_off("TLSQ_PRIOR_GPU") and sys.platform.startswith("linux") and not _GPU["dead"] and _gpu_available():
         return "g60LU"
     return "eB"
 
@@ -1334,12 +1338,13 @@ def _pv2_solve(c, wh, o, metals, cols, eps_r, all_rhs):
         if Q is None:
             Q = P._chol_solve(A, Bm) if all_rhs else F._sym_solve(A, Bm)
         return np.stack([Q[o == a].sum(0) for a in range(len(metals))], 1)
-    if "compiled" in STATE["components"]:
+    if "compiled" in STATE["components"] and FAST["bpcg"]:
         try:
             Q = block_pcg(c, wh, o, len(metals), eps_r, cols)
-            return np.stack([Q[o == a].sum(0) for a in range(len(metals))], 1)
         except np.linalg.LinAlgError:  # the 0.5.3 solve of this window (its compiled PCG, same outcome as 0.5.3)
             _count("bpcg_fallback")
+            Q = _FPREV["mom_fast"](c, wh, o, len(metals), eps_r)[:, cols]
+        return np.stack([Q[o == a].sum(0) for a in range(len(metals))], 1)
     return _FPREV["pv2_solve"](c, wh, o, metals, cols, eps_r, all_rhs)
 
 
@@ -1443,7 +1448,7 @@ class _SerialEx:
         f = Future()
         try:
             f.set_result(fn(*a))
-        except BaseException as e:  # noqa: BLE001  (raised by .result(), as a pool would)
+        except Exception as e:  # noqa: BLE001  (raised by .result(), as a pool would)
             f.set_exception(e)
         return f
 
@@ -1456,7 +1461,12 @@ def _fast_child_init():
     _CHILD[0] = True
     STATE["gpu"] = False
     _set_threads(1)
-    P.DENSE_MAX = FROZEN_DENSE_MAX
+    P.DENSE_MAX = _cpu_dense_max()
+
+
+def _cpu_dense_max() -> int:
+    """proxy.DENSE_MAX of the CPU path (TLSQ_MOM_DENSE_MAX, else the frozen 12,000), as 0.5.3 has it."""
+    return int(_ORIG.get("dense_max", FROZEN_DENSE_MAX))
 
 
 _P2: dict = {}
@@ -1521,8 +1531,43 @@ def _p2_drop(run=None):
         _g_drop()
 
 
+def _avail_bytes():
+    """Memory this process can still take: MemAvailable, or less under a cgroup limit (a Slurm job); None if unknown."""
+    def read(p):
+        with open(p) as f:
+            return f.read()
+
+    out = []
+    try:
+        out += [int(ln.split()[1]) * 1024 for ln in read("/proc/meminfo").splitlines() if ln.startswith("MemAvailable:")]
+        for ln in read("/proc/self/cgroup").splitlines():
+            _, ctl, path = ln.split(":", 2)
+            if ctl == "":
+                root, files = "/sys/fs/cgroup", ("memory.max", "memory.current")
+            elif "memory" in ctl.split(","):
+                root, files = "/sys/fs/cgroup/memory", ("memory.limit_in_bytes", "memory.usage_in_bytes")
+            else:
+                continue
+            for base in (root + path, root):  # the root: a container's own cgroup
+                try:
+                    lim, use = (read(os.path.join(base, x)).strip() for x in files)
+                except OSError:
+                    continue
+                if lim.isdigit() and int(lim) < 1 << 60:
+                    out.append(int(lim) - int(use))
+                break
+    except (OSError, ValueError):
+        pass
+    return min(out) if out else None
+
+
 def _pool_size(n_jobs, default=None):
+    """Window workers: TLSQ_PRIOR_WORKERS (else default, else the CPUs), no more than the jobs, and no more than the free
+    memory holds at one largest dense window (24 n^2 bytes, n = the CPU path's dense limit) per worker."""
     w = FAST["pool_workers"] or default or STATE["cpus"]
+    avail = _avail_bytes()
+    if avail is not None:
+        w = min(int(w), avail // (24 * _cpu_dense_max() ** 2))
     return max(1, min(int(w), n_jobs))
 
 
@@ -1538,25 +1583,36 @@ def _p2_start():
     L = dict(F._LITE)
     lv = _level_of(L)
     Ls = {lv: L}
-    if lv in FAST["pool_levels"]:  # prefetch the finer pool levels this request solves (a level outside the pool list runs alone)
-        for p in FAST["pool_levels"]:
-            if p > lv and p in _WANT[0]:
+    W = _WANT[0]
+    if lv in FAST["pool_levels"] and lv in W:  # prefetch the pool levels this request solves after this one, in its order
+        i = W.index(lv)
+        for p in W[i + 1:]:
+            if p in FAST["pool_levels"] and p not in W[:i + 1]:
                 Ls[p] = dict(L, h=L["gap"] / p)
     _P2.update(L=Ls)
     K = len(L["cores"])
     nw = _pool_size(K * len(Ls))
     _P2["threads"] = max(1, STATE["cpus"] // nw)  # as the vendor pool: CPUs // workers threads per worker
+    order = [(p, k) for p in sorted(Ls, reverse=True) for k in range(K)]  # the finer (longer) level first
+    ex = None
     # small layouts stay in this process: forking costs more than their windows (Space, 2 CPUs: the 9-pad symmetric layout
     # 0.21 -> 0.48 s with a pool, the 14-conductor lattice 5.50 -> 4.62 s)
-    fork = _can_fork(nw, len(L["conds"]))
-    ex = ProcessPoolExecutor(nw, mp_context=get_context("fork"), initializer=_p2_init) if fork else _SerialEx()
+    if _can_fork(nw, len(L["conds"])):
+        try:
+            ex = ProcessPoolExecutor(nw, mp_context=get_context("fork"), initializer=_p2_init)
+            fut = {pk: ex.submit(_p2_job, *pk) for pk in order}
+        except Exception:  # noqa: BLE001  (no pool: a fork refused for memory or processes) the windows in this process
+            _count("pool_fallback")
+            if ex is not None:
+                ex.shutdown(wait=False, cancel_futures=True)
+            ex = None
+    pool = ex is not None
+    if not pool:
+        ex = _SerialEx()
+        fut = {pk: ex.submit(_p2_job, *pk) for pk in order}
     _count("p2_runs")
     _count("p2_prefetched", len(Ls) - 1)
-    fut = {}
-    for p in sorted(Ls, reverse=True):  # the finer (longer) level first, then the current one
-        for k in range(K):
-            fut[(p, k)] = ex.submit(_p2_job, p, k)
-    run = dict(ex=ex, fut=fut, key=_plan_key(L), L=Ls, left=K * len(Ls))
+    run = dict(ex=ex, fut=fut, key=_plan_key(L), L=Ls, left=K * len(Ls), pool=pool)
     _P2.setdefault("runs", []).append(run)
     return lv, run
 
@@ -1578,8 +1634,14 @@ def _p2_lite_job(k):
         lv, run = _p2_start()
     try:
         out = run["fut"].pop((lv, k)).result()
-    except BaseException:  # a failed window ends its run: nothing of it is matched again
+    except Exception:  # noqa: BLE001  (a failed window ends its run: nothing of it is matched again)
         _count("p2_failed")
+        _p2_drop(run)
+        if not run["pool"]:
+            raise
+        _count("pool_fallback")
+        return _P2["job"](k)  # the pool broke (a worker killed, out of memory): this window and the run's others here
+    except BaseException:
         _p2_drop(run)
         raise
     run["left"] -= 1
@@ -1698,15 +1760,20 @@ class _NoRoom(RuntimeError):
     """The free device memory does not hold this window (another process uses the GPU)."""
 
 
-_GPU = dict(off=False, inside=False, fd=None, pid=0, held=False)
+_GPU = dict(off=False, inside=False, fd=None, pid=0, held=False, dead=False)
+
+
+def _gpu_oom(e) -> bool:
+    import torch
+    oom = (_NoRoom, getattr(torch, "OutOfMemoryError", torch.cuda.OutOfMemoryError))
+    return isinstance(e, oom) or (isinstance(e, RuntimeError) and "out of memory" in str(e))
 
 
 def _gpu_error(e) -> bool:
-    import torch
-    if isinstance(e, (_NoRoom, getattr(torch, "OutOfMemoryError", torch.cuda.OutOfMemoryError))):
+    if _gpu_oom(e):
         return True
     m = str(e)
-    return isinstance(e, RuntimeError) and any(t in m for t in ("CUDA", "cuda", "CUBLAS", "cuSOLVER", "cusolver", "out of memory"))
+    return isinstance(e, RuntimeError) and any(t in m for t in ("CUDA", "cuda", "CUBLAS", "cuSOLVER", "cusolver"))
 
 
 def _gpu_need(n) -> int:
@@ -1726,6 +1793,16 @@ def _glock_path(idx) -> str:
     return os.path.join(tempfile.gettempdir(), f"tlsq_prior_gpu{idx}_{os.getuid()}.lock")
 
 
+def _gpu_key(torch, idx) -> str:
+    """The physical device (its UUID, else the index): processes that see different GPUs do not share a lock."""
+    import re
+    try:
+        u = re.sub(r"[^0-9A-Za-z-]", "", str(torch.cuda.get_device_properties(idx).uuid))
+    except Exception:  # noqa: BLE001
+        u = ""
+    return u or str(idx)
+
+
 def _glock():
     """One dense window on a device at a time across this user's processes (level workers and batch workers share the GPU);
     a lock file that cannot be opened or locked: no lock (the free-memory check and the CPU fallback still apply)."""
@@ -1737,7 +1814,7 @@ def _glock():
         dev = torch.device(FAST["dev"])
         idx = dev.index if dev.index is not None else torch.cuda.current_device()
         try:
-            fd = open(_glock_path(idx), "a")
+            fd = open(_glock_path(_gpu_key(torch, idx)), "a")
         except OSError:
             fd = None
         _GPU.update(fd=fd, pid=os.getpid())
@@ -1754,14 +1831,18 @@ def _gunlock():
     if not _GPU["held"]:
         return
     import fcntl
-    import torch
-    torch.cuda.empty_cache()
-    if _GPU["fd"] is not None:
-        try:
-            fcntl.flock(_GPU["fd"], fcntl.LOCK_UN)
-        except OSError:
-            pass
-    _GPU["held"] = False
+    try:
+        import torch
+        torch.cuda.empty_cache()
+    except Exception:  # noqa: BLE001  (a sticky CUDA error raises here too: the lock is released all the same)
+        pass
+    finally:
+        if _GPU["fd"] is not None:
+            try:
+                fcntl.flock(_GPU["fd"], fcntl.LOCK_UN)
+            except OSError:
+                pass
+        _GPU["held"] = False
 
 
 @contextlib.contextmanager
@@ -1777,15 +1858,17 @@ def _cusolver():
 
 
 def _gpu_guard(fn):
-    """A window solve with dense windows up to FAST['x_max'] panels on the device; a device out-of-memory or CUDA error solves the
-    window again from the start by the CPU path (dense up to the frozen size, the H-matrix above)."""
+    """A window solve as 0.5.3's CUDA default (dense up to its 60,000 panels: the same attempts whatever the device holds),
+    each dense window on the device; a window larger than the device holds, a device out-of-memory or a CUDA error solves
+    the window again from the start by the CPU path (dense up to the CPU size, the H-matrix above). Any CUDA error other
+    than out-of-memory turns the device off for the rest of the process (the context may be unusable)."""
     def g(*a, **kw):
-        if not _fmain() or _GPU["inside"]:
+        if not _fmain() or _GPU["inside"] or _GPU["dead"]:
             return fn(*a, **kw)
         old = P.DENSE_MAX
         _GPU["inside"] = True
         try:
-            P.DENSE_MAX = max(old, FAST["x_max"])
+            P.DENSE_MAX = max(old, CFG["gpu_dense_max"])
             try:
                 return fn(*a, **kw)
             except Exception as e:  # noqa: BLE001
@@ -1793,6 +1876,10 @@ def _gpu_guard(fn):
                     raise
                 _count("gpu_fallback")
                 FAST["gpu_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+                if not _gpu_oom(e):
+                    _count("gpu_off")
+                    _GPU["dead"] = STATE["fast_note"] = (f"CUDA solver off ({FAST['gpu_error'][:160]}); the CPU path for the "
+                                                         "rest of the process")
             finally:
                 _gunlock()
             P.DENSE_MAX, _GPU["off"] = old, True
@@ -1808,15 +1895,19 @@ def _gpu_guard(fn):
     return g
 
 
-def gpu_solve(A: _GDev, B):
-    """Cholesky solve of the device matrix with B (numpy); LinAlgError if not positive definite (as the CPU solve)."""
+def gpu_solve(A: _GDev, B, free=False):
+    """Cholesky solve of the device matrix with B (numpy); LinAlgError if not positive definite (as the CPU solve), the
+    matrix freed first if free."""
     import torch
     t = A.t
     Bt = torch.as_tensor(np.ascontiguousarray(B), dtype=torch.float64, device=t.device)
     with _cusolver():
         L, info = torch.linalg.cholesky_ex(t)
         if int(info) > 0:
-            del L
+            del L, Bt, t
+            if free:  # nothing else reads the matrix (all-RHS solve): free it and let the next window in before the re-mesh
+                A.t = None
+                _gunlock()
             raise np.linalg.LinAlgError("not positive definite (device Cholesky)")
         out = torch.cholesky_solve(Bt, L).cpu().numpy()
     A.t = None
@@ -1853,8 +1944,10 @@ def indef_solve(A: _GDev, B):
 
 def _g_assemble(c, wh, diag, eps_r, near):
     n = len(c)
-    if _fmain() and _GPU["inside"] and not _GPU["off"] and FAST["gpu_min"] <= n <= FAST["x_max"]:
+    if _fmain() and _GPU["inside"] and not _GPU["off"] and n >= FAST["gpu_min"]:
         import torch
+        if n > FAST["x_max"]:
+            raise _NoRoom(f"{n} panels: more than the device holds ({FAST['x_max']})")
         _glock()
         if _gpu_need(n) > torch.cuda.mem_get_info(torch.device(FAST["dev"]))[0]:
             torch.cuda.empty_cache()
@@ -1867,7 +1960,7 @@ def _g_assemble(c, wh, diag, eps_r, near):
 
 def _g_chol_solve(A, B):
     if isinstance(A, _GDev):
-        return gpu_solve(A, B)
+        return gpu_solve(A, B, free=True)
     return _FPREV["chol_solve"](A, B)
 
 
@@ -1970,10 +2063,22 @@ def _g_lite_job(k):
         nw = _pool_size(K, max(1, STATE["cpus"] - 1))
         if k != 0 or not _can_fork(nw, len(F._LITE["conds"])):  # no run of this plan (or no pool): the installed job
             return _FPREV["lite_job"](k)
-        ex = ProcessPoolExecutor(nw, mp_context=get_context("fork"), initializer=_fast_child_init)
-        _RUN.update(ex=ex, K=K, key=key, fut={j: ex.submit(_prep, j) for j in range(K)})
+        ex = None
+        try:
+            ex = ProcessPoolExecutor(nw, mp_context=get_context("fork"), initializer=_fast_child_init)
+            fut = {j: ex.submit(_prep, j) for j in range(K)}
+        except Exception:  # noqa: BLE001  (no pool: a fork refused for memory or processes) every window in this process
+            _count("pool_fallback")
+            if ex is not None:
+                ex.shutdown(wait=False, cancel_futures=True)
+            return _FPREV["lite_job"](k)
+        _RUN.update(ex=ex, K=K, key=key, fut=fut)
     try:
         r = _RUN["fut"].pop(k).result()
+    except Exception:  # noqa: BLE001  (the pool broke: a worker killed, out of memory) this window and the rest here
+        _count("pool_fallback")
+        _g_drop()
+        return _FPREV["lite_job"](k)
     except BaseException:
         _g_drop()
         raise
@@ -2157,7 +2262,7 @@ def install(mode=None, components=None, workers=None, cpus=None, target="auto", 
         _UNDO.append(value_patch(F, P, FL))
         STATE["value_patch"] = getattr(value_patch, "__name__", str(value_patch))
     arm = fast_arm() if comps and "ritz" not in comps and STATE["target"] == "geomgnn" else None
-    STATE["fast_note"] = None
+    STATE["fast_note"] = (_GPU["dead"] or None) if arm else None
     if arm:
         STATE["workers"] = 1  # the fast solver runs its own window pool: TLSQ_PRIOR_WORKERS sets its size (1: none)
         FAST["pool_workers"] = max(1, int(w)) if w is not None else None

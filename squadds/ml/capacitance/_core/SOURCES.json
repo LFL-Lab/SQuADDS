@@ -35,7 +35,7 @@
   "paper.py": {
    "source": "deploy/geomgnn/src/geomgnn/paper.py",
    "source_sha256": "ff85b10abc4d520f86b7d84bcfdc9ea02dd9cf6b140b3858ae170bbca0393020",
-   "sha256": "6003593ab7652aef1101c2f59d32d95ebf0a306e28819087f516fa8feef5361b",
+   "sha256": "be3057f169093e78b643ed63b76af3be293fdcf831a91744dc09ae89b3136b93",
    "rewrites": [
     {
      "pattern": "from tlsq_infer\\.layout import prepare",
@@ -115,7 +115,7 @@
   "fastprior_pkg.py": {
    "source": "deploy/geomgnn/src/geomgnn/fastprior_pkg.py",
    "source_sha256": "4fff680f35cb8b098de6c9b1b6fc55780064362ffc829bb47bf69a77454ce38a",
-   "sha256": "144924a145415309588463f492e3d2bd47d4d39540c312d14c1c12fef6d3007a",
+   "sha256": "de0e21cdfc3491ef28c55bf0970b60474bc900f338ea8915ebeb3992be1e7312",
    "rewrites": [
     {
      "pattern": "from geomgnn\\._tlsq",
@@ -430,5 +430,5 @@
    "upstream": "scripts/geomfast/pilot_p2.py (frozen geomfast stage)"
   }
  },
- "fast_solver": "0.5.4: the fast prior solver lives in this package only; deploy/geomgnn (the source above) does not have it. fastprior_pkg.py section 'fast solver' is a port of tl-squadds scripts/gpu_prior/gpu_prior.py (sha256 92aec3399445...) with the review fixes of PR #91 (memo keys on every conductor, the 0.5.3 PCG when the block PCG fails, request-scoped prefetch runs, GPU memory sizing, device lock and CPU fallback). Arms: eB = CPU (macOS, Windows, Linux without CUDA), g60LU = CUDA (Linux default with a GPU; TLSQ_PRIOR_GPU=0 turns it off); TLSQ_PRIOR_FAST=0 = the 0.5.3 solver. api.py keys the prior stack by the arm and TLSQ_PRIOR_WORKERS, paper.py and api.py scope the window pool to one request's levels (fastprior_pkg.levels) and record the arm (prior_stack.solver), levelpar.py and winpool.py keep their workers free of a nested window pool, and levelpar.py runs no level workers under the GPU solver. Matrices agree with 0.5.3 to 1e-6 relative (CPU) and 3e-6 (GPU) on entries of 0.1 fF or more (tests/test_ml_capacitance_fastprior.py, reference computed by 0.5.3)."
+ "fast_solver": "0.5.4: the fast prior solver lives in this package only; deploy/geomgnn (the source above) does not have it. fastprior_pkg.py section 'fast solver' is a port of tl-squadds scripts/gpu_prior/gpu_prior.py (sha256 92aec3399445...) with the review fixes of PR #91 (memo keys on every conductor, the 0.5.3 PCG when the block PCG fails, request-scoped prefetch runs, GPU memory sizing, device lock and CPU fallback, window pools capped by free memory and solved in process when a pool fails, the CPU path for the rest of the process after a CUDA error other than out-of-memory). Arms: eB = CPU (macOS, Windows, Linux without CUDA), g60LU = CUDA (Linux default with a GPU; TLSQ_PRIOR_GPU=0 turns it off); TLSQ_PRIOR_FAST=0 = the 0.5.3 solver. api.py keys the prior stack by the arm and TLSQ_PRIOR_WORKERS, paper.py and api.py scope the window pool to one request's levels (fastprior_pkg.levels) and record the arm (prior_stack.solver), levelpar.py and winpool.py keep their workers free of a nested window pool, and levelpar.py runs no level workers under the GPU solver. Matrices agree with 0.5.3 to 1e-6 relative (CPU) and 3e-6 (GPU) on entries of 0.1 fF or more (tests/test_ml_capacitance_fastprior.py, reference computed by 0.5.3)."
 }
