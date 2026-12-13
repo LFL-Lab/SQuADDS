@@ -127,16 +127,18 @@ On an Apple M5 Pro laptop with 2 threads, ten designs on substrates other than t
 per layout with QCap and 0.16 s with QCap-Fast.
 
 Since SQuADDS 0.5.4 the physics prior is solved faster on large layouts. The 100-qubit chip takes 1.6 min instead of
-3.2 min on an M5 Pro laptop with 18 threads, and the matrices agree with 0.5.3 to 1e-6 relative. On Linux with a CUDA GPU,
-the prior's windows are also solved on the GPU by default: 1.0 min for the chip on a GH200 node (5.2 min with 0.5.3),
-agreeing with 0.5.3 to 3e-6 relative. A window that does not fit in the device memory is solved on the CPU. Settings:
+3.2 min on an M5 Pro laptop with 18 threads. On the nine test layouts and the chip, no matrix entry of 0.1 fF or more moved
+by more than 1e-6 relative from 0.5.3. On Linux with a CUDA GPU, the prior's windows are also solved on the GPU by default:
+1.0 min for the chip on a GH200 node (5.2 min with 0.5.3), within 3e-6 relative of 0.5.3 on the same layouts. A window
+that does not fit in the device memory is solved on the CPU, and after any other CUDA error the rest of the process runs
+on the CPU. Settings:
 
 - ``TLSQ_PRIOR_FAST=0`` runs the 0.5.3 solver.
 - ``TLSQ_PRIOR_GPU=0`` keeps the solver on the CPU on a GPU machine.
-- ``TLSQ_PRIOR_WORKERS`` sets the number of window workers on Linux (default: all threads; 1 means none; layouts with
-  fewer than 12 conductors use none). Windows solves the windows in the main process. macOS solves a call's windows on
-  spawned workers when it has 5 or more windows and in the main process otherwise (``TLSQ_WINDOW_PROCS=0``: always in
-  the main process).
+- ``TLSQ_PRIOR_WORKERS`` sets the number of window workers on Linux (default: all threads, but no more than the free
+  memory holds at about 3.5 GB per worker; 1 means none; layouts with fewer than 12 conductors use none). Windows solves
+  the windows in the main process. macOS solves a call's windows on spawned workers when it has 5 or more windows and in
+  the main process otherwise (``TLSQ_WINDOW_PROCS=0``: always in the main process).
 
 7. Get help
 -----------

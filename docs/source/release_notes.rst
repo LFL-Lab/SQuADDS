@@ -11,6 +11,7 @@ Release Notes
   levels a request solves run in one process pool; ``TLSQ_PRIOR_WORKERS`` sets its size, and 1 means no pool
   (layouts with fewer than 12 conductors, and predictions inside a daemonic process such as a ``multiprocessing.Pool``
   worker, run without one; this holds for the GPU solver's meshing workers too).
+  Each pool worker can use up to about 3.5 GB, so a pool takes only as many workers as the free memory allows.
   The 100-qubit, 781-conductor chip takes 1.6 min instead of 3.2 min on an Apple M5 Pro laptop (18 threads, medians of 5
   and 3 runs: 95 s against 193 s). With the development version of the solver it took 19 min instead of 42 min on
   2 EPYC CPUs and 29 min instead of 62 min on 2 Xeon threads; small components changed little (0.98x to 1.3x), and one
@@ -21,7 +22,8 @@ Release Notes
   ``off`` all turn a switch off).
 - On Linux with a CUDA GPU, the GPU solver is on by default. The windows are meshed on CPU workers and filled and
   factorised on the GPU: dense up to 60,000 panels or as many as the device memory holds, one window at a time per GPU.
-  A window that runs out of device memory, or hits a CUDA error, is solved again on the CPU. On a GH200 node the chip
+  A window that runs out of device memory, or hits a CUDA error, is solved again on the CPU; after a CUDA error other
+  than out-of-memory, the rest of the process runs on the CPU. On a GH200 node the chip
   takes 1.0 min instead of 5.2 min with 0.5.3 (32 CPUs, through ``CapacitancePredictor``, medians of 3 and 2 runs:
   62.6 s against 314 s; the paper's pipeline, which overlaps the embedding with the prior, goes from 2.6 to 1.1 min).
   The mid-size layouts then run their two prior levels in one process instead of two level workers (35 conductors: 8.5 s
@@ -29,7 +31,8 @@ Release Notes
   default there (0.5.3's GPU component), and at most 5.9e-7 from 0.5.3 with the GPU hidden (the chip: MAE 4.3e-7 fF,
   RMSE 2.9e-6 fF). The errors against Q3D are unchanged. ``TLSQ_PRIOR_GPU=0`` turns it off (the CPU solver), and so
   does a GPU that fails to start.
-- The result's ``prior_stack`` records the solver: ``"solver"`` is ``"eB"`` (CPU), ``"g60LU"`` (GPU) or ``"0.5.3"``.
+- The result's ``prior_stack`` records the solver: ``"solver"`` is ``"eB"`` (CPU), ``"g60LU"`` (GPU), ``"certified"``
+  (the certified mode's Ritz solver) or ``"0.5.3"``.
 
 0.5.3 (2026-11-19)
 ------------------
