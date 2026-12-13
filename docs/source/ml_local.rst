@@ -135,8 +135,8 @@ on the CPU. Settings:
 
 - ``TLSQ_PRIOR_FAST=0`` runs the 0.5.3 solver.
 - ``TLSQ_PRIOR_GPU=0`` keeps the solver on the CPU on a GPU machine.
-- ``TLSQ_PRIOR_WORKERS`` sets the number of window workers on Linux (default: all threads, but no more than the free
-  memory holds at about 3.5 GB per worker; 1 means none; layouts with fewer than 12 conductors use none). Windows solves
+- ``TLSQ_PRIOR_WORKERS`` sets the number of window workers on Linux (default: all threads; the default and an
+  explicit value are both capped at what the free memory holds, about 3.5 GB per worker; 1 means none; layouts with fewer than 12 conductors use none). Windows solves
   the windows in the main process. macOS solves a call's windows on spawned workers when it has 5 or more windows and in
   the main process otherwise (``TLSQ_WINDOW_PROCS=0``: always in the main process).
 
