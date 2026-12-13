@@ -1,11 +1,11 @@
 {
- "note": "Frozen inference stage of the tl-squadds Spaces (deploy/geomgnn/src/geomgnn, deploy/tlsq_infer/src/tlsq_infer/layout.py), namespaced under squadds.ml.capacitance._core. Edits: import lines; the network builder moved to squadds.ml.capacitance.network (verbatim from pilot_p2.build_model); spawned worker pools start through _spawn.boot (same worker functions and arguments, the squadds package __init__ is not executed in the workers). Numerics unchanged. User-facing strings that named a model that is not served were rewritten (rewrites of kind user_text).",
+ "note": "Frozen inference stage of the tl-squadds Spaces (deploy/geomgnn/src/geomgnn, deploy/tlsq_infer/src/tlsq_infer/layout.py), namespaced under squadds.ml.capacitance._core. Edits: import lines; the network builder moved to squadds.ml.capacitance.network (verbatim from pilot_p2.build_model); spawned worker pools start through _spawn.boot (same worker functions and arguments, the squadds package __init__ is not executed in the workers). Numerics unchanged, except the 0.5.4 fast prior solver (fast_solver; files marked local_changes). User-facing strings that named a model that is not served were rewritten (rewrites of kind user_text).",
  "tl_squadds_repo": "github.com/shanto268/tl-squadds (private), branch paper-backup",
  "files": {
   "api.py": {
    "source": "deploy/geomgnn/src/geomgnn/api.py",
    "source_sha256": "7905e805e48377dc36f60241e042a597bb7afb5491b5f4c89d8a0a5b28ff975f",
-   "sha256": "43520420834ebec345929bc9cf4d342106d01195c870a484aa175255ea59166b",
+   "sha256": "e7d5433e88b6af627b3bd3f39a9fe262d77dac99225bded6745fa036bd259908",
    "rewrites": [
     {
      "pattern": "module=r\"geomgnn\\\\\\.fastprior_pkg\"",
@@ -29,12 +29,13 @@
      "count": 1,
      "kind": "user_text"
     }
-   ]
+   ],
+   "local_changes": "0.5.4 fast prior solver (see fast_solver): this file is no longer the source plus the rewrites"
   },
   "paper.py": {
    "source": "deploy/geomgnn/src/geomgnn/paper.py",
    "source_sha256": "ff85b10abc4d520f86b7d84bcfdc9ea02dd9cf6b140b3858ae170bbca0393020",
-   "sha256": "13af06c61a45024cb80fbc9683325e7711f8d5f053bcd9c8e17d6f05a8c137ab",
+   "sha256": "6003593ab7652aef1101c2f59d32d95ebf0a306e28819087f516fa8feef5361b",
    "rewrites": [
     {
      "pattern": "from tlsq_infer\\.layout import prepare",
@@ -53,7 +54,8 @@
      "count": 1,
      "kind": "user_text"
     }
-   ]
+   ],
+   "local_changes": "0.5.4 fast prior solver (see fast_solver): this file is no longer the source plus the rewrites"
   },
   "flagship.py": {
    "source": "deploy/geomgnn/src/geomgnn/flagship.py",
@@ -113,7 +115,7 @@
   "fastprior_pkg.py": {
    "source": "deploy/geomgnn/src/geomgnn/fastprior_pkg.py",
    "source_sha256": "4fff680f35cb8b098de6c9b1b6fc55780064362ffc829bb47bf69a77454ce38a",
-   "sha256": "b60d4e36dbb7da6ea8a114f53eec520566bffcddaa5128ab53f80d245c4ec9a9",
+   "sha256": "564761f8c6e78952e6195b47cb962cbab0b7beb00c2364354fbb9803ef49b936",
    "rewrites": [
     {
      "pattern": "from geomgnn\\._tlsq",
@@ -125,7 +127,8 @@
      "replacement": "\"squadds.ml.capacitance._core._tlsq.embed.fastprior\" in sys.modules",
      "count": 1
     }
-   ]
+   ],
+   "local_changes": "0.5.4 fast prior solver (see fast_solver): this file is no longer the source plus the rewrites"
   },
   "priorv2.py": {
    "source": "deploy/geomgnn/src/geomgnn/priorv2.py",
@@ -154,7 +157,7 @@
   "levelpar.py": {
    "source": "deploy/geomgnn/src/geomgnn/levelpar.py",
    "source_sha256": "69e7d1199e9642cfef399d5ee6737f4bcd768ef863372065d60082d81398eb22",
-   "sha256": "09a7fad9c84b936ce2b7528106ee289f2d89591e758786689f40cf8ca54666a6",
+   "sha256": "473168a1357d7172b2099d8165413750ab551816d7f279a257b6233b7318ec42",
    "rewrites": [
     {
      "pattern": "from geomgnn\\._tlsq",
@@ -176,7 +179,8 @@
      "replacement": "from ._spawn import boot\n            ini, args = boot(_init, [here], A._STATE[\"prior_impl\"], A._STATE[\"pr\"], threads)\n            ex = ProcessPoolExecutor(n, mp_context=get_context(\"spawn\"), initializer=ini, initargs=args)",
      "count": 1
     }
-   ]
+   ],
+   "local_changes": "0.5.4 fast prior solver (see fast_solver): this file is no longer the source plus the rewrites"
   },
   "overlap.py": {
    "source": "deploy/geomgnn/src/geomgnn/overlap.py",
@@ -225,7 +229,8 @@
      "replacement": "from ._spawn import boot\n        ini, args = boot(_init, [here], A._STATE[\"prior_impl\"], A._STATE[\"pr\"], state)\n        super().__init__(max_workers, mp_context=get_context(\"spawn\"), initializer=ini, initargs=args)",
      "count": 1
     }
-   ]
+   ],
+   "local_changes": "0.5.4 fast prior solver (see fast_solver): this file is no longer the source plus the rewrites"
   },
   "fastmom.py": {
    "source": "deploy/geomgnn/src/geomgnn/fastmom.py",
@@ -425,5 +430,5 @@
    "upstream": "scripts/geomfast/pilot_p2.py (frozen geomfast stage)"
   }
  },
- "fast_solver": "0.5.4: fastprior_pkg.py gained the fast prior solver (section 'fast solver'), ported from tl-squadds scripts/gpu_prior/gpu_prior.py (sha256 92aec3399445...; arms eB = CPU default, g60LU = CUDA opt-in); api.py keys the prior stack by the solver arm, levelpar.py keys its level workers by the stack, winpool.py makes its window workers pool workers of the fast solver, paper.py and api.py tell the window pool which levels a request solves (fastprior_pkg.levels). Matrices agree with the solver before it to 1e-6 relative (CPU) and 3e-6 (GPU) on entries of 0.1 fF or more (tests/test_ml_capacitance_fastprior.py)."
+ "fast_solver": "0.5.4: the fast prior solver lives in this package only; deploy/geomgnn (the source above) does not have it. fastprior_pkg.py section 'fast solver' is a port of tl-squadds scripts/gpu_prior/gpu_prior.py (sha256 92aec3399445...) with the review fixes of PR #91 (memo keys on every conductor, the 0.5.3 PCG when the block PCG fails, request-scoped prefetch runs, GPU memory sizing, device lock and CPU fallback). Arms: eB = CPU (macOS, Windows, Linux without CUDA), g60LU = CUDA (Linux default with a GPU; TLSQ_PRIOR_GPU=0 turns it off); TLSQ_PRIOR_FAST=0 = the 0.5.3 solver. api.py keys the prior stack by the arm and TLSQ_PRIOR_WORKERS, paper.py and api.py scope the window pool to one request's levels (fastprior_pkg.levels) and record the arm (prior_stack.solver), levelpar.py and winpool.py keep their workers free of a nested window pool. Matrices agree with 0.5.3 to 1e-6 relative (CPU) and 3e-6 (GPU) on entries of 0.1 fF or more (tests/test_ml_capacitance_fastprior.py, reference computed by 0.5.3)."
 }

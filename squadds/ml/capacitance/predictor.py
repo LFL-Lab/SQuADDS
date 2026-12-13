@@ -112,6 +112,7 @@ def _stack_record(a: dict) -> tuple[dict | None, str | None]:
             "mode": A._STATE.get("mode") or "frozen",
             "alpha": PA.ALPHA,
             "method": "local_gap micro-MoM (slab)",
+            "solver": PA._solver(),
         },
         st.get("version"),
     )
@@ -362,6 +363,7 @@ _WORKER: dict = {}
 def _worker_init(model, threads):
     RT._USER_ENV.update(TLSQ_WINDOW_PROCS="0", TLSQ_LEVEL_PROCS="0")  # one process per layout: no nested worker pools
     os.environ.update(RT._USER_ENV)
+    os.environ["TLSQ_PRIOR_WORKERS"] = "1"  # nor the fast solver's window pool
     _WORKER["p"] = CapacitancePredictor(model, threads=threads)
 
 

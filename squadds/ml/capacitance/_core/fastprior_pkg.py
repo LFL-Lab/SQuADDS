@@ -43,7 +43,7 @@ MIXED_GATED = True  # PROTOCOL.md G3 passed on Discovery x86 (A5): prior <= 4.4e
 COMPONENTS = ("fv", "parallel", "hmat_vec", "compiled", "gpu", "mixed", "ritz")
 CFG = dict(device="cuda", gpu_min=2000, gpu_dense_max=60000, rows=4096, ritz_tau=1e-3, ritz_maxit=12, ritz_dense_n=3000,
            ritz_start="tmpl", refine_steps=6, refine_tol=1e-13)
-STATE = dict(mode=None, components=(), cpus=1, workers=1, gpu=False, value_patch=None, target=None, parallel_off=None, fast=None)
+STATE = dict(mode=None, components=(), cpus=1, workers=1, gpu=False, value_patch=None, target=None, parallel_off=None, fast=None, fast_note=None)
 F = P = FL = None  # bound vendor modules: fastprior, proxy, fastprior_loc
 _ORIG: dict = {}
 _UNDO: list = []
@@ -1157,26 +1157,37 @@ def certificates(clear=True) -> list:
 
 # ------------------------------------------------------------------------------------------------ fast solver
 # agents/gpu_prior (code_e: scripts/gpu_prior/gpu_prior.py 92aec3399445), installed on top of the stack (after the value patch).
-# (i)  "eB", CPU, default: indefinite dense windows detected from the overlap block and solved by a float32 Cholesky + float64
-#      Schur block + refinement; block PCG for the H-matrix windows; memoised level-independent work, ref_gap by an STRtree;
-#      one fork pool over both mesh levels (all CPUs). Final matrix within 1e-6 relative of the solver without it.
-# (ii) "g60LU", CUDA GPU, opt-in (TLSQ_PRIOR_GPU=1, Linux): windows meshed on forked CPU workers, dense fill and
-#      Cholesky (LU when indefinite) on the GPU up to 60,000 panels; memo and tree as (i). Within 3e-6 relative.
-# TLSQ_PRIOR_FAST=0 turns both off (the solver as before).
+# (i)  "eB", CPU (macOS, Windows, Linux without CUDA, or TLSQ_PRIOR_GPU=0): dense windows of >= 2,000 panels checked for
+#      indefiniteness from the overlap block, an indefinite one solved by a float32 Cholesky + float64 Schur block +
+#      refinement; block PCG for the H-matrix windows (the 0.5.3 PCG when it fails); memoised level-independent work,
+#      ref_gap by an STRtree; on Linux one fork pool over the levels a request solves (TLSQ_PRIOR_WORKERS workers, default
+#      all CPUs; 1 = no pool). Final matrix within 1e-6 relative of 0.5.3.
+# (ii) "g60LU", Linux with a CUDA GPU (TLSQ_PRIOR_GPU=0 turns it off): windows meshed on forked CPU workers, dense fill and
+#      Cholesky (LU when indefinite) on the GPU up to 60,000 panels or what the device memory holds, one window on the device
+#      at a time per GPU (all processes); a window that runs out of device memory, or hits a CUDA error, is solved again by
+#      the CPU path. Within 3e-6 relative.
+# TLSQ_PRIOR_FAST=0 turns both off (the 0.5.3 solver).
 FAST = dict(cpu_indef=None, bpcg=False, refgap=False, memo=False, pool2=False, gpu=False, indef_min_n=2000, border_max=4000,
-            indef_tol=1e-6, border_steps=10, refine_tol=1e-13, bpcg_tol=1e-10, bpcg_rank=1e-10, pool_levels=(1.5, 3.0),
+            indef_tol=1e-6, border_steps=10, refine_tol=1e-13, bpcg_tol=None, bpcg_rank=1e-10, pool_levels=(1.5, 3.0),
             pool_workers=None, x_max=60000, gpu_min=2000, workers=None, rows=4096, dev="cuda")
 FAST_ARMS = {"eB": dict(cpu_indef="border", bpcg=True, refgap=True, memo=True, pool2=True),
              "g60LU": dict(gpu=True, x_max=60000, refgap=True, memo=True)}
 _FAST_MAIN = [0]
 _FPREV: dict = {}
+FAST_STATS = dict(detect=0, indef=0, border=0, border_ldl=0, bpcg=0, bpcg_fallback=0, p2_runs=0, p2_prefetched=0, p2_failed=0, p2_dropped=0,
+                  gpu_windows=0, gpu_fallback=0)
+
+
+def _count(k, n=1):
+    FAST_STATS[k] += n
 
 
 def fast_arm():
-    """The fast solver this process installs: None (TLSQ_PRIOR_FAST=0), 'g60LU' (TLSQ_PRIOR_GPU=1 with CUDA, Linux), else 'eB'."""
+    """The fast solver this process installs: None (TLSQ_PRIOR_FAST=0: 0.5.3), 'g60LU' (Linux with CUDA, unless
+    TLSQ_PRIOR_GPU=0), else 'eB'."""
     if os.environ.get("TLSQ_PRIOR_FAST", "1") == "0":
         return None
-    if os.environ.get("TLSQ_PRIOR_GPU", "0") == "1" and sys.platform.startswith("linux") and _gpu_available():
+    if os.environ.get("TLSQ_PRIOR_GPU", "1") != "0" and sys.platform.startswith("linux") and _gpu_available():
         return "g60LU"
     return "eB"
 
@@ -1208,11 +1219,13 @@ def _sym_block(A, S):
 
 def detect_indef(A, c, wh, o):
     """(indefinite?, overlap panel set): min eigenvalue of the overlap block < -indef_tol x its max eigenvalue."""
+    _count("detect")
     S = _overlap_set(c, wh, o)
     ind = False
     if 0 < len(S) <= FAST["border_max"]:
         ev = np.linalg.eigvalsh(_sym_block(A, S))
         ind = bool(ev[0] < -FAST["indef_tol"] * ev[-1])
+    _count("indef", ind)
     return ind, S
 
 
@@ -1226,6 +1239,7 @@ def border_solve(A, B, S):
     float64 refinement on the full system; LinAlgError when the clean block is not PD or refinement stalls."""
     from scipy.linalg import lu_factor, lu_solve
     from scipy.linalg.blas import dsymm
+    _count("border")
     n = A.shape[0]
     cl = np.setdiff1d(np.arange(n), S)
     cf = cho_factor(A[np.ix_(cl, cl)].astype(np.float32, order="F"), lower=True, overwrite_a=True, check_finite=False)
@@ -1255,6 +1269,8 @@ def block_pcg(c, wh, o, n_metals, eps_r, cols):
     """Panel charges for the metals `cols` by block PCG on the compiled operator and block-Jacobi preconditioner (FastOp); a
     metal without panels raises at once (as compiled_pcg)."""
     from scipy.linalg import qr
+    _count("bpcg")
+    tol = FAST["bpcg_tol"] or P.HMAT["tol"]
     Ball = (o[:, None] == np.arange(n_metals)[None, :]).astype(float)
     if not np.all(Ball.sum(0) > 0):
         raise np.linalg.LinAlgError("H-matrix PCG: a metal without panels (zero right-hand side; frozen: NaN residual)")
@@ -1280,7 +1296,7 @@ def block_pcg(c, wh, o, n_metals, eps_r, cols):
         X += Pd @ al
         R -= Q @ al
         res = (np.sqrt((R * R).sum(0)) / bn).max()
-        if res < FAST["bpcg_tol"]:
+        if res < tol:
             return X
         if not np.isfinite(res):
             break
@@ -1303,6 +1319,7 @@ def _dense_cpu(c, wh, o, metals, cols, eps_r, all_rhs):
     try:
         return A, Bm, border_solve(A, Bm, S)
     except np.linalg.LinAlgError:
+        _count("border_ldl")
         return A, Bm, _ldl(A, Bm)
 
 
@@ -1314,8 +1331,11 @@ def _pv2_solve(c, wh, o, metals, cols, eps_r, all_rhs):
             Q = P._chol_solve(A, Bm) if all_rhs else F._sym_solve(A, Bm)
         return np.stack([Q[o == a].sum(0) for a in range(len(metals))], 1)
     if "compiled" in STATE["components"]:
-        Q = block_pcg(c, wh, o, len(metals), eps_r, cols)
-        return np.stack([Q[o == a].sum(0) for a in range(len(metals))], 1)
+        try:
+            Q = block_pcg(c, wh, o, len(metals), eps_r, cols)
+            return np.stack([Q[o == a].sum(0) for a in range(len(metals))], 1)
+        except np.linalg.LinAlgError:  # the 0.5.3 solve of this window (its compiled PCG, same outcome as 0.5.3)
+            _count("bpcg_fallback")
     return _FPREV["pv2_solve"](c, wh, o, metals, cols, eps_r, all_rhs)
 
 
@@ -1323,7 +1343,11 @@ def _mom_fast_bpcg(c, wh, o, n_metals, eps_r=11.45, dense_max=None):
     n = len(c)
     if n <= (P.DENSE_MAX if dense_max is None else dense_max) or "compiled" not in STATE["components"]:
         return _FPREV["mom_fast"](c, wh, o, n_metals, eps_r, dense_max)
-    return block_pcg(c, wh, o, n_metals, eps_r, np.arange(n_metals))
+    try:
+        return block_pcg(c, wh, o, n_metals, eps_r, np.arange(n_metals))
+    except np.linalg.LinAlgError:
+        _count("bpcg_fallback")
+        return _FPREV["mom_fast"](c, wh, o, n_metals, eps_r, dense_max)
 
 
 def ref_gap_tree(metals, sliver=None):
@@ -1367,36 +1391,44 @@ _MEMO: dict = {}
 
 
 def _memo(name, fn, key):
-    """Memoise fn on key(*args) (ids of the geometry objects, kept alive in the cache, plus value arguments and the substrate)."""
+    """Memoise fn on key(*args): the id of every geometry object (each kept alive in the cache, so no id is reused while its
+    entry lives), the value arguments and the substrate."""
     def g(*a, **kw):
-        k = (name, P.SUBSTRATE.get("model"), P.SUBSTRATE.get("t_um"), F.ALPHA_GAP_SHARE) + key(*a, **kw)
+        k, alive = key(*a, **kw)
+        k = (name, P.SUBSTRATE.get("model"), P.SUBSTRATE.get("t_um"), F.ALPHA_GAP_SHARE) + k
         hit = _MEMO.get(k)
         if hit is not None:
             return hit[1]
         out = fn(*a, **kw)
         if len(_MEMO) > 64:
             _MEMO.clear()
-        _MEMO[k] = ((a, kw), out)
+        _MEMO[k] = ((alive, a, kw), out)
         return out
     g.__wrapped__ = fn
     return g
 
 
-def _ids(G, conds):
-    return (id(G), len(conds), id(conds[0]) if len(conds) else 0, id(conds[-1]) if len(conds) else 0)
+def _ids(objs):
+    objs = tuple(objs)
+    return tuple(map(id, objs)), objs
 
 
 def _enc(v):
     return (v.dtype.str, v.shape, v.tobytes()) if isinstance(v, np.ndarray) else repr(v)
 
 
+def _key_args(a, kw):
+    return tuple(_enc(v) for v in a) + tuple((k, _enc(v)) for k, v in sorted(kw.items()))
+
+
 def _key_gen(G, conds, *a, **kw):
-    return _ids(G, conds) + tuple(_enc(v) for v in a) + tuple((k, _enc(v)) for k, v in sorted(kw.items()))
+    ids, alive = _ids([G, *conds])
+    return ids + ("|",) + _key_args(a, kw), alive
 
 
 def _key_metals(metals, *a, **kw):
-    return (id(metals[0]), len(metals), id(metals[1]) if len(metals) > 1 else 0, id(metals[-1])) + \
-        tuple(_enc(v) for v in a) + tuple((k, _enc(v)) for k, v in sorted(kw.items()))
+    ids, alive = _ids(metals)
+    return ids + ("|",) + _key_args(a, kw), alive
 
 
 class _SerialEx:
@@ -1405,7 +1437,10 @@ class _SerialEx:
     def submit(self, fn, *a):
         from concurrent.futures import Future
         f = Future()
-        f.set_result(fn(*a))
+        try:
+            f.set_result(fn(*a))
+        except BaseException as e:  # noqa: BLE001  (raised by .result(), as a pool would)
+            f.set_exception(e)
         return f
 
     def shutdown(self, wait=True, cancel_futures=False):
@@ -1443,12 +1478,15 @@ _WANT = [()]
 
 @contextlib.contextmanager
 def levels(lv):
-    """The prior levels this request solves, in order: the window pool prefetches only those (none outside this block)."""
+    """One request that solves these prior levels in turn: the window pool prefetches only those (none outside this block),
+    and every window run of the request is shut down when it ends."""
+    _p2_drop()
     _WANT[0] = tuple(float(p) for p in lv)
     try:
         yield
     finally:
         _WANT[0] = ()
+        _p2_drop()
 
 
 def _level_of(L):
@@ -1460,23 +1498,34 @@ def _level_of(L):
 
 
 def _plan_key(L):
-    return (id(L["G"]), len(L["conds"]), float(L["gap"]), float(L["R_g"]), float(L["margin"]), float(L["budget"]),
-            tuple(L["levels"]), tuple(tuple(int(i) for i in c) for c in L["cores"]))
+    """Everything a window job reads besides h: the geometry (ids; the run keeps them alive), the plan, the substrate and
+    the installed window solver."""
+    return (id(L["G"]), tuple(map(id, L["conds"])), float(L["gap"]), float(L["R_g"]), float(L["margin"]), float(L["budget"]),
+            float(L["eps_r"]), float(L["fill_um"]), tuple(L["levels"]), tuple(tuple(int(i) for i in c) for c in L["cores"]),
+            F.LITE_WINDOW_PPG[0], P.SUBSTRATE.get("model"), P.SUBSTRATE.get("t_um"), F.ALPHA_GAP_SHARE, id(F._window_solve),
+            id(F._lite_window), STATE["value_patch"])
 
 
-def _p2_drop(keep=None):
-    """Shut down the window runs of other layouts (a level that was prefetched but never asked for)."""
+def _p2_drop(run=None):
+    """Shut down and forget one window run (or all of them, GPU runs included)."""
     for r in list(_P2.get("runs", [])):
-        if keep is None or r["key"][0] != keep:
+        if run is None or r is run:
             r["ex"].shutdown(wait=False, cancel_futures=True)
             _P2["runs"].remove(r)
+            _count("p2_dropped", len(r["fut"]))  # windows solved or queued but never used
+    if run is None:
+        _g_drop()
+
+
+def _pool_size(n_jobs, default=None):
+    w = FAST["pool_workers"] or default or STATE["cpus"]
+    return max(1, min(int(w), n_jobs))
 
 
 def _p2_start():
     from concurrent.futures import ProcessPoolExecutor
     from multiprocessing import get_context
     L = dict(F._LITE)
-    _p2_drop(id(L["G"]))
     lv = _level_of(L)
     Ls = {lv: L}
     if lv in FAST["pool_levels"]:  # prefetch the finer pool levels this request solves (a level outside the pool list runs alone)
@@ -1485,9 +1534,12 @@ def _p2_start():
                 Ls[p] = dict(L, h=L["gap"] / p)
     _P2.update(L=Ls)
     K = len(L["cores"])
-    nw = max(1, min(FAST["pool_workers"] or STATE["cpus"], K * len(Ls)))
+    nw = _pool_size(K * len(Ls))
     _P2["threads"] = max(1, STATE["cpus"] // nw)  # as the vendor pool: CPUs // workers threads per worker
-    ex = ProcessPoolExecutor(nw, mp_context=get_context("fork"), initializer=_p2_init) if sys.platform.startswith("linux") else _SerialEx()
+    fork = sys.platform.startswith("linux") and nw > 1
+    ex = ProcessPoolExecutor(nw, mp_context=get_context("fork"), initializer=_p2_init) if fork else _SerialEx()
+    _count("p2_runs")
+    _count("p2_prefetched", len(Ls) - 1)
     fut = {}
     for p in sorted(Ls, reverse=True):  # the finer (longer) level first, then the current one
         for k in range(K):
@@ -1503,15 +1555,21 @@ def _p2_lite_job(k):
     L = F._LITE
     lv = _level_of(L)
     run = None
+    key = _plan_key(L)
     for r in _P2.get("runs", []):
-        if (lv, k) in r["fut"] and r["key"] == _plan_key(L) and L["h"] == r["L"][lv]["h"]:
+        if (lv, k) in r["fut"] and r["key"] == key and L["h"] == r["L"][lv]["h"]:
             run = r
             break
     if run is None:
         if k != 0:
             return _P2["job"](k)
         lv, run = _p2_start()
-    out = run["fut"].pop((lv, k)).result()
+    try:
+        out = run["fut"].pop((lv, k)).result()
+    except BaseException:  # a failed window ends its run: nothing of it is matched again
+        _count("p2_failed")
+        _p2_drop(run)
+        raise
     run["left"] -= 1
     if run["left"] == 0:
         run["ex"].shutdown(wait=True)
@@ -1624,10 +1682,90 @@ def gpu_fill(c, wh, diag, eps_r, near):
     return A
 
 
-def _release(big):
-    if big:
+class _NoRoom(RuntimeError):
+    """The free device memory does not hold this window (another process uses the GPU)."""
+
+
+_GPU = dict(off=False, inside=False, fd=None, pid=0, held=False)
+_LINALG = [None]
+
+
+def _gpu_error(e) -> bool:
+    import torch
+    if isinstance(e, (_NoRoom, getattr(torch, "OutOfMemoryError", torch.cuda.OutOfMemoryError))):
+        return True
+    m = str(e)
+    return isinstance(e, RuntimeError) and any(t in m for t in ("CUDA", "cuda", "CUBLAS", "cuSOLVER", "cusolver", "out of memory"))
+
+
+def _gpu_need(n) -> int:
+    """Device bytes of one dense window: the matrix and its factor (float64) plus the fill's row blocks."""
+    return 16 * n * n + 32 * FAST["rows"] * n + (256 << 20)
+
+
+def _gpu_cap(total) -> int:
+    """Largest dense window the device holds (whole memory less 2 GiB)."""
+    n = int(np.sqrt(max(0, total - (2 << 30) - (256 << 20)) / 16))
+    while n > 0 and _gpu_need(n) > total - (2 << 30):
+        n -= 256
+    return max(0, n)
+
+
+def _glock():
+    """One dense window on a device at a time across processes (level workers and batch workers share the GPU)."""
+    import fcntl
+    if _GPU["held"]:
+        return
+    if _GPU["pid"] != os.getpid():
         import torch
-        torch.cuda.empty_cache()
+        dev = torch.device(FAST["dev"])
+        idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        _GPU.update(fd=open(os.path.join(tempfile.gettempdir(), f"tlsq_prior_gpu{idx}.lock"), "a"), pid=os.getpid())
+    fcntl.flock(_GPU["fd"], fcntl.LOCK_EX)
+    _GPU["held"] = True
+
+
+def _gunlock():
+    """Free this process's cached device memory and let the next window in."""
+    if not _GPU["held"]:
+        return
+    import fcntl
+    import torch
+    torch.cuda.empty_cache()
+    fcntl.flock(_GPU["fd"], fcntl.LOCK_UN)
+    _GPU["held"] = False
+
+
+def _gpu_guard(fn):
+    """A window solve with dense windows up to FAST['x_max'] panels on the device; a device out-of-memory or CUDA error solves the
+    window again from the start by the CPU path (dense up to the frozen size, the H-matrix above)."""
+    def g(*a, **kw):
+        if not _fmain() or _GPU["inside"]:
+            return fn(*a, **kw)
+        old = P.DENSE_MAX
+        _GPU["inside"] = True
+        try:
+            P.DENSE_MAX = max(old, FAST["x_max"])
+            try:
+                return fn(*a, **kw)
+            except Exception as e:  # noqa: BLE001
+                if not _gpu_error(e):
+                    raise
+                _count("gpu_fallback")
+                FAST["gpu_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+            finally:
+                _gunlock()
+            P.DENSE_MAX, _GPU["off"] = old, True
+            try:
+                return fn(*a, **kw)
+            finally:
+                _GPU["off"] = False
+        finally:
+            P.DENSE_MAX = old
+            _GPU["inside"] = False
+            _gunlock()
+    g.__wrapped__ = fn
+    return g
 
 
 def gpu_solve(A: _GDev, B):
@@ -1642,7 +1780,7 @@ def gpu_solve(A: _GDev, B):
     out = torch.cholesky_solve(Bt, L).cpu().numpy()
     A.t = None
     del L, Bt, t
-    _release(A.n > 20000)
+    _gunlock()
     return out
 
 
@@ -1661,15 +1799,26 @@ def indef_solve(A: _GDev, B):
         if np.isfinite(out).all():
             A.t = None
             del X, Bt, t
-            _release(A.n > 20000)
+            _gunlock()
             return out
     from scipy.linalg import solve
-    return solve(A.t.cpu().numpy(), B, lower=True, assume_a="sym", overwrite_a=True, check_finite=False)
+    H = A.t.cpu().numpy()
+    A.t = None
+    del X, Bt, t
+    _gunlock()
+    return solve(H, B, lower=True, assume_a="sym", overwrite_a=True, check_finite=False)
 
 
 def _g_assemble(c, wh, diag, eps_r, near):
     n = len(c)
-    if _fmain() and FAST["gpu_min"] <= n <= FAST["x_max"]:
+    if _fmain() and _GPU["inside"] and not _GPU["off"] and FAST["gpu_min"] <= n <= FAST["x_max"]:
+        import torch
+        _glock()
+        if _gpu_need(n) > torch.cuda.mem_get_info(torch.device(FAST["dev"]))[0]:
+            torch.cuda.empty_cache()
+            if _gpu_need(n) > torch.cuda.mem_get_info(torch.device(FAST["dev"]))[0]:
+                raise _NoRoom(f"{n} panels: the free device memory does not hold the window")
+        _count("gpu_windows")
         return _GDev(gpu_fill(c, wh, diag, eps_r, near), n)
     return _FPREV["assemble"](c, wh, diag, eps_r, near)
 
@@ -1737,22 +1886,32 @@ def _prep(k):
     return "done", k, out
 
 
-def _start_run():
-    from concurrent.futures import ProcessPoolExecutor
-    from multiprocessing import get_context
-    K = len(F._LITE["cores"])
-    nw = max(1, min(FAST["workers"] or max(1, STATE["cpus"] - 1), K))
-    ex = ProcessPoolExecutor(nw, mp_context=get_context("fork"), initializer=_fast_child_init)
-    _RUN.clear()
-    _RUN.update(ex=ex, K=K, fut={k: ex.submit(_prep, k) for k in range(K)})
+def _g_drop():
+    if _RUN:
+        _RUN["ex"].shutdown(wait=False, cancel_futures=True)
+        _RUN.clear()
 
 
 def _g_lite_job(k):
+    """Window k: meshed ahead on the forked workers (all windows of the level at once), solved here (dense on the device)."""
     if not _fmain():
         return _FPREV["lite_job"](k)
-    if k == 0 or not _RUN:
-        _start_run()
-    r = _RUN["fut"][k].result()
+    from concurrent.futures import ProcessPoolExecutor
+    from multiprocessing import get_context
+    key = _plan_key(F._LITE) + (F._LITE["h"],)
+    K = len(F._LITE["cores"])
+    if k == 0 or _RUN.get("key") != key:
+        _g_drop()
+        nw = _pool_size(K, max(1, STATE["cpus"] - 1))
+        if k != 0 or nw == 1:  # no run of this plan (or no pool): the window as the installed job solves it
+            return _FPREV["lite_job"](k)
+        ex = ProcessPoolExecutor(nw, mp_context=get_context("fork"), initializer=_fast_child_init)
+        _RUN.update(ex=ex, K=K, key=key, fut={j: ex.submit(_prep, j) for j in range(K)})
+    try:
+        r = _RUN["fut"].pop(k).result()
+    except BaseException:
+        _g_drop()
+        raise
     if r[0] == "done":
         out = r[2]
     else:
@@ -1767,10 +1926,9 @@ def _g_lite_job(k):
         _NEAR.pop(int(k), None)
         out[3]["build_s"] = t_build
         out[3]["mesh_s"] += t_mesh
-    if k == _RUN["K"] - 1:
+    if not _RUN["fut"]:
         _RUN["ex"].shutdown(wait=True)
         _RUN.clear()
-        _release(True)
     return out
 
 
@@ -1780,12 +1938,16 @@ def _g_warm():
     rng = np.random.default_rng(0)
     c = rng.random((600, 2)) * 100
     wh = np.full((600, 2), 0.5)
-    gpu_solve(_GDev(gpu_fill(c, wh, P.rect_self(wh[:, 0], wh[:, 1]), 11.45, P.rect_potential), 600), np.ones((600, 2)))
-    torch.cuda.synchronize()
+    try:
+        gpu_solve(_GDev(gpu_fill(c, wh, P.rect_self(wh[:, 0], wh[:, 1]), 11.45, P.rect_potential), 600), np.ones((600, 2)))
+        torch.cuda.synchronize()
+    finally:
+        _gunlock()
 
 
-def _fast_install(arm):
-    """Install arm (FAST_ARMS) on the bound modules; returns the undo callable."""
+def _fast_install(arm, register):
+    """Install arm (FAST_ARMS) on the bound modules; register(undo) is called before anything is patched, so a failure
+    part-way (the GPU warm-up) unwinds in full."""
     from . import priorv2 as PV2
     FAST.update(FAST_ARMS[arm])
     undo = []
@@ -1807,8 +1969,8 @@ def _fast_install(arm):
     if FAST["refgap"]:
         _FPREV["ref_gap"] = FL.ref_gap
         put(FL, "ref_gap", ref_gap_tree)
-    if FAST["memo"]:
-        for nm in ("canonical_frames", "pocket_ids", "formula_prior", "dipole_far"):
+    if FAST["memo"]:  # (dipole_far is not memoised: the far-field patch swaps it in and out on every formula_prior call)
+        for nm in ("canonical_frames", "pocket_ids", "formula_prior"):
             put(F, nm, _memo(nm, getattr(F, nm), _key_gen))
         put(F, "gap_of", _memo("gap_of", F.gap_of, _key_metals))
         put(F, "_gap_size", _memo("gap_size", F._gap_size, _key_metals))
@@ -1816,28 +1978,35 @@ def _fast_install(arm):
     if FAST["pool2"]:
         _P2["job"] = F._lite_job
         put(F, "_lite_job", _p2_lite_job)
-    if FAST["gpu"]:
-        import torch
-        torch.backends.cuda.preferred_linalg_library("cusolver")
-        put(P, "DENSE_MAX", max(FROZEN_DENSE_MAX, FAST["x_max"]))
-        _FPREV.update(assemble=P._assemble, chol_solve=P._chol_solve, sym_solve=F._sym_solve, lite_job=F._lite_job,
-                      lite_window=F._lite_window, lite_mesh=F._lite_mesh)
-        for mod, nm, fn in ((P, "_assemble", _g_assemble), (P, "_chol_solve", _g_chol_solve), (F, "_sym_solve", _g_sym_solve),
-                            (F, "_lite_job", _g_lite_job), (F, "_lite_window", _g_lite_window), (F, "_lite_mesh", _g_lite_mesh)):
-            put(mod, nm, fn)
-        _g_warm()
 
     def uninstall_fast():
         _p2_drop()
-        if _RUN:
-            _RUN["ex"].shutdown(wait=False, cancel_futures=True)
-            _RUN.clear()
         for mod, nm, old in reversed(undo):
             setattr(mod, nm, old)
+        undo.clear()
+        if _LINALG[0] is not None:
+            import torch
+            torch.backends.cuda.preferred_linalg_library(_LINALG[0])
+            _LINALG[0] = None
         _MEMO.clear()
         _FPREV.clear()
         _FAST_MAIN[0] = 0
-        FAST.update(cpu_indef=None, bpcg=False, refgap=False, memo=False, pool2=False, gpu=False)
+        _GPU.update(off=False, inside=False)
+        FAST.update(cpu_indef=None, bpcg=False, refgap=False, memo=False, pool2=False, gpu=False, x_max=60000, gpu_error=None)
+    register(uninstall_fast)
+    if FAST["gpu"]:
+        import torch
+        dev = torch.device(FAST["dev"])
+        FAST["x_max"] = min(FAST["x_max"], _gpu_cap(torch.cuda.get_device_properties(dev).total_memory))
+        _LINALG[0] = torch.backends.cuda.preferred_linalg_library()
+        torch.backends.cuda.preferred_linalg_library("cusolver")
+        _FPREV.update(assemble=P._assemble, chol_solve=P._chol_solve, sym_solve=F._sym_solve, lite_job=F._lite_job,
+                      lite_window=F._lite_window, lite_mesh=F._lite_mesh)
+        for mod, nm, fn in ((P, "_assemble", _g_assemble), (P, "_chol_solve", _g_chol_solve), (F, "_sym_solve", _g_sym_solve),
+                            (F, "_lite_job", _g_lite_job), (F, "_lite_window", _g_lite_window), (F, "_lite_mesh", _g_lite_mesh),
+                            (F, "_window_solve", _gpu_guard(F._window_solve)), (FL, "_solve", _gpu_guard(FL._solve))):
+            put(mod, nm, fn)
+        _g_warm()
     return uninstall_fast
 
 
@@ -1934,9 +2103,21 @@ def install(mode=None, components=None, workers=None, cpus=None, target="auto", 
         _UNDO.append(value_patch(F, P, FL))
         STATE["value_patch"] = getattr(value_patch, "__name__", str(value_patch))
     arm = fast_arm() if comps and "ritz" not in comps and STATE["target"] == "geomgnn" else None
+    STATE["fast_note"] = None
     if arm:
-        STATE["workers"] = 1  # the fast solver runs its own window pool
-        _UNDO.append(_fast_install(arm))
+        STATE["workers"] = 1  # the fast solver runs its own window pool: TLSQ_PRIOR_WORKERS sets its size (1: none)
+        FAST["pool_workers"] = max(1, int(w)) if w is not None else None
+        try:
+            _fast_install(arm, _UNDO.append)
+        except Exception as e:  # noqa: BLE001  (the GPU warm-up failed: unwind it, then the CPU solver)
+            if arm != "g60LU":
+                raise
+            _UNDO.pop()()
+            STATE["fast_note"] = f"CUDA solver off ({type(e).__name__}: {str(e)[:160]}); CPU solver instead"
+            arm = "eB"
+            _fast_install(arm, _UNDO.append)
+        if STATE["gpu"] is False:  # the 0.5.3 gpu component is replaced by the fast solver
+            STATE["components"] = tuple(c for c in STATE["components"] if c != "gpu")
     STATE["fast"] = arm
     return dict(STATE)
 
@@ -1962,7 +2143,8 @@ def uninstall() -> None:
         except Exception:  # noqa: BLE001
             pass
     _TP.clear()
-    STATE.update(mode=None, components=(), workers=1, gpu=False, value_patch=None, parallel_off=None, fast=None)
+    STATE.update(mode=None, components=(), workers=1, gpu=False, value_patch=None, parallel_off=None, fast=None, fast_note=None)
+    FAST["pool_workers"] = None
 
 
 @contextlib.contextmanager

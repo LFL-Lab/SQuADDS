@@ -260,6 +260,12 @@ def solve_levels(sc, levels, threads=2, stack=None) -> tuple[dict, dict]:
     return {p: out[p] for p in levels}, {f"{p:g}": tm[f"{p:g}"] for p in levels}
 
 
+def _solver() -> str:
+    """The window solver of the installed prior stack: 'eB' (fast CPU), 'g60LU' (fast CUDA) or '0.5.3'."""
+    from . import fastprior_pkg
+    return fastprior_pkg.STATE.get("fast") or "0.5.3"
+
+
 def _solve_levels(sc, levels, threads, eps_r, t_um) -> tuple[dict, dict]:
     from ._tlsq.embed.fastprior_loc import micro_mom_loc
     from . import levelpar
@@ -274,12 +280,13 @@ def _solve_levels(sc, levels, threads, eps_r, t_um) -> tuple[dict, dict]:
     from .fastprior_pkg import levels as _want
     try:
         fastprior.ALPHA_GAP_SHARE = ALPHA
-        for p in levels:
-            t = time.perf_counter()
-            with proxy.substrate("slab_open", t_um), A._quiet_mixed_cast(), _want(levels):
-                mat, _, _ = micro_mom_loc(sc.conductors[0].geom, [c.geom for c in sc.conductors[1:]], eps_r=eps_r, ppg=p)
-            out[p] = -mat
-            tm[f"{p:g}"] = time.perf_counter() - t
+        with _want(levels):  # one request: the window pool may prefetch the later levels
+            for p in levels:
+                t = time.perf_counter()
+                with proxy.substrate("slab_open", t_um), A._quiet_mixed_cast():
+                    mat, _, _ = micro_mom_loc(sc.conductors[0].geom, [c.geom for c in sc.conductors[1:]], eps_r=eps_r, ppg=p)
+                out[p] = -mat
+                tm[f"{p:g}"] = time.perf_counter() - t
     finally:
         fastprior.ALPHA_GAP_SHARE = old
     return out, tm
@@ -395,7 +402,8 @@ def predict(prepared, name, reg, substrate="Si (cryogenic, training)", thickness
             "network_arm": a.get("arm"), "levels_ppg": levels_of(a) if a["kind"] != "gnn" or not (a.get("learned_prior") or a.get("stack") is None) else [],
             "weights_sha256": _hashes(a, "checkpoints"), "learned_prior_sha256": (_hashes(a, "surrogate") or [None])[0],
             "prior_stack": (None if st is None else {"name": a["stack"], "patches": A._STATE.get("patches", []), "mode": A._STATE.get("mode") or "frozen",
-                                                     "alpha": ALPHA, "method": "local_gap micro-MoM (slab)"}),
+                                                     "alpha": ALPHA, "method": "local_gap micro-MoM (slab)",
+                                                     "solver": _solver()}),
             "package_version": f"geomgnn {__version__}", "registry_version": reg["version"],
             "substrate": substrate if not isinstance(substrate, (int, float)) else f"custom eps={eps:g}", "eps_r": eps, "thickness_um": t_um,
             "substrate_route": sub, "training_stack": {"eps_r": A.EPS_TRAIN, "thickness_um": A.T_TRAIN_UM},

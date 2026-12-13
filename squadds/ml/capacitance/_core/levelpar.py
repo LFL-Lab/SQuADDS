@@ -34,6 +34,7 @@ def enabled(sc, levels, threads: int = 2) -> bool:
 def _init(paths, impl, pr, threads):
     for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMBA_NUM_THREADS", "TLSQ_NUM_THREADS"):
         os.environ[k] = str(threads)
+    os.environ["TLSQ_PRIOR_WORKERS"] = "1"  # the levels already run side by side: no window pool inside a level worker
     for p in reversed(paths):
         if p not in sys.path:
             sys.path.insert(0, p)
