@@ -905,7 +905,8 @@ def test_gpu_lock_per_device():
     a = fp._gpu_key(torch_with("GPU-1a2b/3c"), 0)
     b = fp._gpu_key(torch_with("GPU-9f8e"), 0)
     assert a == "GPU-1a2b3c" and a != b and fp._gpu_key(torch_with(None), 1) == "1"
-    assert fp._glock_path(a) != fp._glock_path(b)
+    if hasattr(os, "getuid"):  # the lock exists where fcntl does (Linux)
+        assert fp._glock_path(a) != fp._glock_path(b)
 
 
 def test_solver_name(monkeypatch):
