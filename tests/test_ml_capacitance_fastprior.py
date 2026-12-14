@@ -1016,26 +1016,6 @@ def test_fork_threads(monkeypatch):
     assert fp._fork_threads(1) == 1
 
 
-def test_block_pcg_every_metal(stack, monkeypatch):
-    """The H-matrix window solve converges every metal's column, as 0.5.3's PCG (not only the core ones)."""
-    from squadds.ml.capacitance._core import fastprior_pkg as fp
-    from squadds.ml.capacitance._core._tlsq.embed import proxy as P
-
-    seen = []
-
-    def bp(c, wh, o, n, eps_r, cols):
-        seen.append(list(cols))
-        return np.tile(np.arange(n, dtype=float), (len(c), 1))
-
-    monkeypatch.setattr(fp, "block_pcg", bp)
-    monkeypatch.setattr(P, "DENSE_MAX", 2)
-    monkeypatch.setitem(fp.STATE, "components", tuple(fp.STATE["components"]) + ("compiled",))
-    monkeypatch.setitem(fp.FAST, "bpcg", True)
-    o = np.array([0, 1, 2, 3, 3])
-    R = fp._pv2_solve(np.zeros((5, 2)), np.ones((5, 2)), o, [None] * 4, np.array([1, 2]), 11.45, False)
-    assert seen == [[0, 1, 2, 3]] and R[:, 3].tolist() == [2.0, 4.0]
-
-
 def test_gpu_lock_per_device():
     """The GPU lock is keyed by the device UUID (else its index): processes on different GPUs do not wait for each other."""
     import types

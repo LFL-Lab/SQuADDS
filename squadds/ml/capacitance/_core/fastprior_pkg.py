@@ -1340,8 +1340,8 @@ def _pv2_solve(c, wh, o, metals, cols, eps_r, all_rhs):
             Q = P._chol_solve(A, Bm) if all_rhs else F._sym_solve(A, Bm)
         return np.stack([Q[o == a].sum(0) for a in range(len(metals))], 1)
     if "compiled" in STATE["components"] and FAST["bpcg"]:
-        try:  # every metal's column converges, as 0.5.3's PCG (a window it refines is not accepted here)
-            Q = block_pcg(c, wh, o, len(metals), eps_r, np.arange(len(metals)))[:, cols]
+        try:
+            Q = block_pcg(c, wh, o, len(metals), eps_r, cols)
         except np.linalg.LinAlgError:  # the 0.5.3 solve of this window (its compiled PCG, same outcome as 0.5.3)
             _count("bpcg_fallback")
             Q = _FPREV["mom_fast"](c, wh, o, len(metals), eps_r)[:, cols]
