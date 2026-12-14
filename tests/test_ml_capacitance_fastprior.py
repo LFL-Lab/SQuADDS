@@ -159,7 +159,8 @@ def test_fast_prior_not_slower(qcap, monkeypatch, name):
         f"fast prior speed {name} ({sys.platform}, {REF['threads']} threads): best of 6 {min(old):.2f} s -> {min(new):.2f} s, "
         f"{min(old) / min(new):.2f}x"
     )
-    assert min(new) <= 1.0 * min(old), (name, old, new)
+    slack = 1.1 if os.environ.get("CI") else 1.0  # shared CI runners: 0.93-1.65x on the same commit
+    assert min(new) <= slack * min(old), (name, old, new)
 
 
 @pytest.mark.integration
