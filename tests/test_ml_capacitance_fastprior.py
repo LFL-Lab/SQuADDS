@@ -25,7 +25,8 @@ Unit tests (no model): the arm switch, memo keys, the block PCG, its iteration c
 solve, the prefetch runs and their request order, the window pool size and its memory cap, a pool that cannot start or
 breaks (windows in this process), Ctrl-C in serial windows, the workers' dense size, no pool in daemonic processes, the
 GPU warm-up unwind (to the exact CPU solver), the GPU guard (out of memory, a sticky CUDA error; torch stand-ins), the
-device Cholesky failure, the GPU lock file and its per-device key, the GPU window memo and install / uninstall symmetry."""
+device Cholesky failure, the GPU lock file and its per-device key, the GPU window memo, install / uninstall symmetry and
+the numba threads of the BLAS-calling kernel."""
 
 from __future__ import annotations
 
@@ -1015,6 +1016,58 @@ def test_fork_threads(monkeypatch):
         monkeypatch.setattr(threadpoolctl, "threadpool_info", lambda i=info: i)
         assert fp._fork_threads(4) == want
     assert fp._fork_threads(1) == 1
+
+
+def test_blas_safe_threads(monkeypatch):
+    """The H-matrix apply kernel calls BLAS from every numba thread: it runs on at most the smallest compiled MAX_THREADS of
+    the loaded OpenBLAS copies (more callers overflowed OpenBLAS's buffer table and segfaulted at 72 threads on a GH200),
+    unchanged at or below the cap and without OpenBLAS, and the thread count is restored afterwards."""
+    import ctypes
+    import types
+
+    threadpoolctl = pytest.importorskip("threadpoolctl")
+    from squadds.ml.capacitance._core import fastprior_pkg as fp
+
+    cfg = {
+        "/scipy.so": ("scipy_openblas_get_config", b"OpenBLAS 0.3.31.dev DYNAMIC_ARCH NO_AFFINITY neoversev2 MAX_THREADS=64"),
+        "/numpy.so": ("scipy_openblas_get_config64_", b"OpenBLAS 0.3.34 USE64BITINT DYNAMIC_ARCH MAX_THREADS=128"),
+        "/old.so": ("openblas_get_config", b"OpenBLAS 0.3.10 NO_AFFINITY"),
+    }
+
+    def cdll(path):
+        name, text = cfg[path]
+        return types.SimpleNamespace(**{name: lambda: text})
+
+    info = [dict(internal_api="openblas", filepath=p) for p in cfg] + [dict(internal_api="openmp", filepath="/gomp.so")]
+    monkeypatch.setattr(threadpoolctl, "threadpool_info", lambda: info)
+    monkeypatch.setattr(ctypes, "CDLL", cdll)
+    n, calls = [72], []
+
+    def set_n(k):
+        calls.append(k)
+        n[0] = k
+
+    monkeypatch.setattr(fp, "nb", types.SimpleNamespace(get_num_threads=lambda: n[0], set_num_threads=set_n))
+    fp._openblas_max_threads.cache_clear()
+    try:
+        assert fp._openblas_max_threads() == 64
+        with fp._blas_safe_threads():
+            assert n[0] == 64
+        assert n[0] == 72
+        with pytest.raises(RuntimeError), fp._blas_safe_threads():
+            raise RuntimeError
+        assert n[0] == 72 and calls == [64, 72, 64, 72]
+        n[0] = 64
+        with fp._blas_safe_threads():
+            assert n[0] == 64
+        info[:] = info[-1:]  # no OpenBLAS (e.g. Accelerate, MKL): no cap
+        fp._openblas_max_threads.cache_clear()
+        n[0] = 72
+        with fp._blas_safe_threads():
+            assert n[0] == 72
+        assert calls == [64, 72, 64, 72]
+    finally:
+        fp._openblas_max_threads.cache_clear()
 
 
 def test_gpu_lock_per_device():

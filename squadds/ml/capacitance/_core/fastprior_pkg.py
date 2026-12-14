@@ -27,9 +27,12 @@ Value hook: install(..., value_patch=fn) with fn(F, P, FL) -> undo callable (e.g
 from __future__ import annotations
 
 import contextlib
+import ctypes
+import functools
 import inspect
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -429,6 +432,48 @@ def _numba():
     return dict(nb=nb, build=_build, apply=_apply, far=_far)
 
 
+@functools.lru_cache(maxsize=1)
+def _openblas_max_threads() -> int | None:
+    """Smallest compiled thread limit (MAX_THREADS=) of the OpenBLAS libraries in this process, None without OpenBLAS."""
+    try:
+        from threadpoolctl import threadpool_info
+        libs = [d["filepath"] for d in threadpool_info() if d.get("internal_api") == "openblas"]
+    except Exception:  # noqa: BLE001
+        return None
+    caps = []
+    for path in libs:
+        try:
+            lib = ctypes.CDLL(path)
+        except OSError:
+            continue
+        for name in ("openblas_get_config", "openblas_get_config64_", "scipy_openblas_get_config", "scipy_openblas_get_config64_"):
+            f = getattr(lib, name, None)
+            if f is not None:
+                f.restype = ctypes.c_char_p
+                m = re.search(rb"MAX_THREADS=(\d+)", f() or b"")
+                if m:
+                    caps.append(int(m.group(1)))
+                break
+    return min(caps) if caps else None
+
+
+@contextlib.contextmanager
+def _blas_safe_threads():
+    """numba threads of a kernel that calls BLAS (scipy's OpenBLAS) at most OpenBLAS's compiled MAX_THREADS: more concurrent
+    callers overflow its buffer table ("precompiled NUM_THREADS exceeded"), and that path segfaulted at 72 threads on the
+    GH200 (MAX_THREADS=64). The block partition stays as built, so the result is unchanged."""
+    n = nb.get_num_threads()
+    cap = _openblas_max_threads()
+    if cap is None or n <= cap:
+        yield
+        return
+    nb.set_num_threads(cap)
+    try:
+        yield
+    finally:
+        nb.set_num_threads(n)
+
+
 class HFar:
     """Far kernel sum_{j != i} x_j / d_ij as an H-matrix (frozen block plan: leaf 128, eta 2). (varritz/hmat.py)"""
 
@@ -500,7 +545,8 @@ class HFar:
     def __call__(self, X):
         Xp = np.ascontiguousarray(X[self.perm])
         Yp = np.empty_like(Xp)
-        _numba()["apply"](Xp, *self.args, self.nthr, Yp)
+        with _blas_safe_threads():
+            _numba()["apply"](Xp, *self.args, self.nthr, Yp)
         Y = np.empty_like(Yp)
         Y[self.perm] = Yp
         return Y

@@ -115,7 +115,7 @@
   "fastprior_pkg.py": {
    "source": "deploy/geomgnn/src/geomgnn/fastprior_pkg.py",
    "source_sha256": "4fff680f35cb8b098de6c9b1b6fc55780064362ffc829bb47bf69a77454ce38a",
-   "sha256": "317638fdb3695a8a37853aa77a78b41358a91a0bebb0aaabd7e18d2b647c9d31",
+   "sha256": "2bd9c3193ca6eec28e1fa5e29eaf61c8b837faa1af1758bf4546c2d1ca795d8b",
    "rewrites": [
     {
      "pattern": "from geomgnn\\._tlsq",
@@ -432,5 +432,5 @@
    "upstream": "scripts/geomfast/pilot_p2.py (frozen geomfast stage)"
   }
  },
- "fast_solver": "0.5.4: the fast prior solver lives in this package only; deploy/geomgnn (the source above) does not have it. fastprior_pkg.py section 'fast solver' is a port of tl-squadds scripts/gpu_prior/gpu_prior.py (sha256 92aec3399445...) with the review fixes of PR #91 (memo keys on every conductor, the 0.5.3 PCG when the block PCG fails, request-scoped prefetch runs, GPU memory sizing, device lock and CPU fallback, window pools capped by free memory and solved in process when a pool fails, the CPU path for the rest of the process after a CUDA error other than out-of-memory). Arms: eB = CPU (macOS, Windows, Linux without CUDA), g60LU = CUDA (Linux default with a GPU; TLSQ_PRIOR_GPU=0 turns it off); TLSQ_PRIOR_FAST=0 = the 0.5.3 solver. api.py keys the prior stack by the arm and TLSQ_PRIOR_WORKERS, paper.py and api.py scope the window pool to one request's levels (fastprior_pkg.levels) and record the arm (prior_stack.solver), levelpar.py and winpool.py keep their workers free of a nested window pool, and levelpar.py runs no level workers under the GPU solver. Matrices agree with 0.5.3 to 1e-6 relative (CPU) and 3e-6 (GPU) on entries of 0.1 fF or more (tests/test_ml_capacitance_fastprior.py, reference computed by 0.5.3)."
+ "fast_solver": "0.5.4: the fast prior solver lives in this package only; deploy/geomgnn (the source above) does not have it. fastprior_pkg.py section 'fast solver' is a port of tl-squadds scripts/gpu_prior/gpu_prior.py (sha256 92aec3399445...) with the review fixes of PR #91 (memo keys on every conductor, the 0.5.3 PCG when the block PCG fails, request-scoped prefetch runs, GPU memory sizing, device lock and CPU fallback, window pools capped by free memory and solved in process when a pool fails, the CPU path for the rest of the process after a CUDA error other than out-of-memory, the numba threads of the H-matrix apply kernel, which calls BLAS, capped at OpenBLAS's compiled MAX_THREADS). Arms: eB = CPU (macOS, Windows, Linux without CUDA), g60LU = CUDA (Linux default with a GPU; TLSQ_PRIOR_GPU=0 turns it off); TLSQ_PRIOR_FAST=0 = the 0.5.3 solver. api.py keys the prior stack by the arm and TLSQ_PRIOR_WORKERS, paper.py and api.py scope the window pool to one request's levels (fastprior_pkg.levels) and record the arm (prior_stack.solver), levelpar.py and winpool.py keep their workers free of a nested window pool, and levelpar.py runs no level workers under the GPU solver. Matrices agree with 0.5.3 to 1e-6 relative (CPU) and 3e-6 (GPU) on entries of 0.1 fF or more (tests/test_ml_capacitance_fastprior.py, reference computed by 0.5.3)."
 }
