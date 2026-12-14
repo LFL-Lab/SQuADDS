@@ -15,7 +15,7 @@ Release Notes
   smallest free memory of the process's cgroup and its ancestors, e.g. a Slurm job), an explicit ``TLSQ_PRIOR_WORKERS``
   included. A pool worker gets CPUs // workers BLAS threads when the BLAS is fork-safe (OpenBLAS on pthreads, MKL
   sequential or on Intel OpenMP) and one thread otherwise.
-  The 100-qubit, 781-conductor chip takes 1.6 min instead of 3.2-3.4 min on an Apple M5 Pro laptop (18 threads: 99-103 s against 190-206 s). With the development version of the solver it took 19 min instead of 42 min on
+  The 100-qubit, 781-conductor chip takes 1.4 min instead of 3.2-3.4 min on an Apple M5 Pro laptop (18 threads: 86-89 s against 190-206 s). With the development version of the solver it took 19 min instead of 42 min on
   2 EPYC CPUs and 29 min instead of 62 min on 2 Xeon threads; small components changed little (0.98x to 1.3x), and one
   mid-size layout got slower: the 35-conductor grid, 0.85x with the CPU solver on 32 CPUs of a GH200 node.
   On the nine test layouts and the 100-qubit chip, no entry of the final matrix of 0.1 fF or more moved by more than
@@ -28,13 +28,20 @@ Release Notes
   window above 12,000 panels is refined, not solved directly.
   A window that runs out of device memory, or hits a CUDA error, is solved again on the CPU; after a CUDA error other
   than out-of-memory, the rest of the process runs on the CPU. On a GH200 node the chip
-  takes 1.0 min instead of 5.2 min with 0.5.3 (32 CPUs, through ``CapacitancePredictor``, medians of 3 and 2 runs:
-  62.6 s against 314 s; the paper's pipeline, which overlaps the embedding with the prior, goes from 2.6 to 1.1 min).
+  takes 34 s instead of 5.2 min with 0.5.3 (32 CPUs, through ``CapacitancePredictor``: 33.2-33.7 s against 314 s; the
+  same with all 72 CPUs, and 40 s on the 72 CPUs alone).
   The mid-size layouts then run their two prior levels in one process instead of two level workers (35 conductors: 8.5 s
   to 5.9 s). Its parity tolerance is 3e-6 relative, not 1e-6. Measured on the GH200 it is bit-identical to 0.5.3's own
   default there (0.5.3's GPU component), and at most 5.9e-7 from 0.5.3 with the GPU hidden (the chip: MAE 4.3e-7 fF,
   RMSE 2.9e-6 fF). The errors against Q3D are unchanged. ``TLSQ_PRIOR_GPU=0`` turns it off (the CPU solver), and so
   does a GPU that fails to start.
+- Large layouts spend less time outside the solves, with the same answers bit for bit. The boundary of every conductor
+  is sampled in one pass per ring instead of one GEOS call per point (checked against GEOS at first use; GEOS itself if
+  they differ), the embedding that runs during the solves returns the array edge table (the networks' inputs no longer
+  take 13 s to pack on the chip), the GPU solver keeps its device memory between windows instead of freeing it after
+  each one, and it meshes on at most 24 workers (``TLSQ_PRIOR_WORKERS`` still sets the count): every fork of the process
+  costs time, and 24 keep the GPU busy. On the chip this took the GH200 from 59-65 s to 34 s and the laptop from 95-97 s
+  to 86-89 s.
 - The result's ``prior_stack`` records the solver: ``"solver"`` is ``"eB"`` (CPU), ``"g60LU"`` (GPU), ``"g60LU->cpu"``
   (the GPU until a CUDA error during this request, then the CPU path), ``"certified"`` (the certified mode's Ritz solver)
   or ``"0.5.3"``. Worker processes started after a CUDA error stay on the CPU.
