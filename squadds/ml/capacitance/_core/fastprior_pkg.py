@@ -1565,11 +1565,11 @@ def _avail_bytes():
 
 def _pool_size(n_jobs, default=None):
     """Window workers: TLSQ_PRIOR_WORKERS (else default, else the CPUs), no more than the jobs, and no more than the free
-    memory holds at one largest dense window (24 n^2 bytes, n = the CPU path's dense limit) per worker."""
+    memory holds at one largest dense window (20 n^2 bytes, n = the CPU path's dense limit) per worker."""
     w = FAST["pool_workers"] or default or STATE["cpus"]
     avail = _avail_bytes()
     if avail is not None:
-        w = min(int(w), avail // (24 * _cpu_dense_max() ** 2))
+        w = min(int(w), avail // (20 * _cpu_dense_max() ** 2))
     return max(1, min(int(w), n_jobs))
 
 

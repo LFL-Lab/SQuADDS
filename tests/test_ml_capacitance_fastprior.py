@@ -624,7 +624,7 @@ def test_pool_memory_cap(monkeypatch):
     """The window pool takes no more workers than the free memory holds at one largest dense window each (1: no pool)."""
     from squadds.ml.capacitance._core import fastprior_pkg as fp
 
-    one = 24 * fp._cpu_dense_max() ** 2
+    one = 20 * fp._cpu_dense_max() ** 2
     monkeypatch.setitem(fp.STATE, "cpus", 16)
     monkeypatch.setitem(fp.FAST, "pool_workers", None)
     for avail, want in ((None, 8), (100 * one, 8), (int(2.5 * one), 2), (one // 2, 1), (-1, 1)):

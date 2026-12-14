@@ -11,7 +11,7 @@ Release Notes
   levels a request solves run in one process pool; ``TLSQ_PRIOR_WORKERS`` sets its size, and 1 means no pool
   (layouts with fewer than 12 conductors, and predictions inside a daemonic process such as a ``multiprocessing.Pool``
   worker, run without one; this holds for the GPU solver's meshing workers too).
-  Each pool worker can use up to about 3.5 GB, so a pool takes only as many workers as the free memory allows (the
+  Each pool worker can use up to about 2.9 GB, so a pool takes only as many workers as the free memory allows (the
   smallest free memory of the process's cgroup and its ancestors, e.g. a Slurm job), an explicit ``TLSQ_PRIOR_WORKERS``
   included. A pool worker gets CPUs // workers BLAS threads when the BLAS is fork-safe (OpenBLAS on pthreads, MKL
   sequential or on Intel OpenMP) and one thread otherwise.
