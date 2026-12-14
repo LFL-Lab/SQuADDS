@@ -126,10 +126,10 @@ median times per layout with 2 threads (N is the size of the matrix, ground incl
 On an Apple M5 Pro laptop with 2 threads, ten designs on substrates other than the training one took a median of 3.6 s
 per layout with QCap and 0.16 s with QCap-Fast.
 
-Since SQuADDS 0.5.4 the physics prior is solved faster on large layouts. The 100-qubit chip takes 1.4 min instead of
+Since SQuADDS 0.5.4 the physics prior is solved faster on large layouts. The 100-qubit chip takes 1.7 min instead of
 3.2-3.4 min on an M5 Pro laptop with 18 threads. On the nine test layouts and the chip, no matrix entry of 0.1 fF or more moved
 by more than 1e-6 relative from 0.5.3. On Linux with a CUDA GPU, the prior's windows are also solved on the GPU by default:
-34 s for the chip on a GH200 node (5.2 min with 0.5.3), within 3e-6 relative of 0.5.3 on the same layouts. A window
+35 s for the chip on a GH200 node (5.2 min with 0.5.3), within 3e-6 relative of 0.5.3 on the same layouts. A window
 that does not fit in the device memory is solved on the CPU, and after any other CUDA error the rest of the process runs
 on the CPU. Settings:
 
