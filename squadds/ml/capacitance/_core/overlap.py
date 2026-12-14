@@ -27,7 +27,7 @@ def _settings() -> dict:
     from squadds.ml.capacitance._core._tlsq.uge import blocks
 
     return {"EMBED_MODE": dict(blocks.EMBED_MODE), "EMBED_CACHE": dict(blocks.EMBED_CACHE),
-            "FAR_DECIMATION": dict(blocks.FAR_DECIMATION)}
+            "FAR_DECIMATION": dict(blocks.FAR_DECIMATION), "EDGE_TABLE": dict(blocks.EDGE_TABLE)}
 
 
 def _apply(threads: int, st: dict):

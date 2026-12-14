@@ -50,6 +50,7 @@ _UNDO: list = []
 _PARENT = [0]
 _CHILD = [False]
 _TP: list = []
+GPU_POOL = 24  # meshing workers that feed the GPU solver (TLSQ_PRIOR_WORKERS overrides)
 STATS = dict(compiled_calls=0)  # per-process counters
 LOG: list = []  # Ritz / exact solve records of the running prior call (certified mode)
 CERTS: list = []  # one certificate per micro_mom_loc call (certified mode)
@@ -1866,14 +1867,32 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_gpu_forked)
 
 
-def _gunlock():
-    """Free this process's cached device memory and let the next window in."""
+def _gempty():
+    """The device cache back to the driver at the end of a level (another process may want the GPU between requests)."""
+    try:
+        import torch
+        if torch.cuda.is_initialized():
+            torch.cuda.empty_cache()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _gunlock(force=False):
+    """Let the next window in. This process's cached device memory is freed only when it holds more than an eighth of the
+    device (after a large window): the next windows of this process reuse the cache and other processes still find room
+    (an empty_cache per window cost 4.7 s of the 100-qubit chip on the GH200)."""
     if not _GPU["held"]:
         return
     import fcntl
     try:
         import torch
-        torch.cuda.empty_cache()
+        try:
+            dev = torch.device(FAST["dev"])
+            keep = not force and torch.cuda.memory_reserved(dev) <= torch.cuda.get_device_properties(dev).total_memory // 8
+        except Exception:  # noqa: BLE001
+            keep = False
+        if not keep:
+            torch.cuda.empty_cache()
     except Exception:  # noqa: BLE001  (a sticky CUDA error raises here too: the lock is released all the same)
         pass
     finally:
@@ -1921,7 +1940,7 @@ def _gpu_guard(fn):
                     _GPU["dead"] = STATE["fast_note"] = (f"CUDA solver off ({FAST['gpu_error'][:160]}); the CPU path for the "
                                                          "rest of the process")
             finally:
-                _gunlock()
+                _gunlock(force=True)
             P.DENSE_MAX, _GPU["off"] = old, True
             try:
                 return fn(*a, **kw)
@@ -2108,7 +2127,9 @@ def _g_lite_job(k):
     if k == 0 or _RUN.get("key") != key or (_GPU["dead"] and _RUN.get("dead") is False):
         rest = k != 0 and _RUN.get("key") == key  # the device went off during this level: its other windows on the workers
         _g_drop()
-        nw = _pool_size(K - k, max(1, STATE["cpus"] - 1))
+        # meshing workers for the device: GPU_POOL at most (each fork of this process costs ~56 ms; on the GH200 chip 24
+        # workers keep the device fed: prior 35.6 s with 71, 29.4 s with 24); workers that solve (device off): every CPU
+        nw = _pool_size(K - k, max(1, STATE["cpus"] - 1 if _GPU["dead"] else min(STATE["cpus"] - 1, GPU_POOL)))
         if (k != 0 and not rest) or not _can_fork(nw, len(F._LITE["conds"])):  # no run of this plan (or no pool): here
             return _FPREV["lite_job"](k)
         ex = None
@@ -2141,6 +2162,7 @@ def _g_lite_job(k):
     if not _RUN["fut"]:
         _RUN["ex"].shutdown(wait=True)
         _RUN.clear()
+        _gempty()
     return out
 
 

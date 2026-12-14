@@ -1097,3 +1097,70 @@ def test_gpu_off_rest_on_workers(stack, monkeypatch):
         fp._g_drop()
     assert runs == [[0, 1, 2, 3], [2, 3]]
     assert out == [(0, False), (1, False), (2, True), (3, True)]
+
+
+def test_gunlock_keeps_small_device_cache(fake_cuda, monkeypatch):
+    """The lock is released after every window; the device cache is freed only above an eighth of the device, after a CUDA
+    error (force) and at the end of a level."""
+    import types
+
+    from squadds.ml.capacitance._core import fastprior_pkg as fp
+
+    cuda = fake_cuda["torch"].cuda
+    total, reserved = 96 << 30, [1 << 30]
+    cuda.memory_reserved = lambda dev: reserved[0]
+    cuda.get_device_properties = lambda dev: types.SimpleNamespace(total_memory=total)
+    cuda.is_initialized = lambda: True
+    fake_cuda["torch"].device = lambda d: d
+    monkeypatch.setitem(fp.FAST, "dev", "cuda:0")
+    for res, force, freed in ((1 << 30, False, 0), (total // 4, False, 1), (1 << 30, True, 1)):
+        reserved[0], fake_cuda["empty"] = res, 0
+        fp._GPU["held"] = True
+        fp._gunlock(force=force)
+        assert fake_cuda["empty"] == freed and not fp._GPU["held"]
+    fake_cuda["empty"] = 0
+    fp._gempty()
+    assert fake_cuda["empty"] == 1
+
+
+def test_sample_boundary_vectorised_is_geos():
+    """The vectorised boundary sampler gives GEOS's line_interpolate_point bit for bit (holes, multipolygons, repeated
+    vertices), and the GEOS call is used when the probe fails."""
+    import shapely
+
+    from squadds.ml.capacitance._core._tlsq import geometry as Gm
+
+    rng = np.random.default_rng(3)
+    t = np.sort(rng.random(300)) * 2 * np.pi
+    ext = np.c_[(400 + 60 * rng.random(300)) * np.cos(t), (400 + 60 * rng.random(300)) * np.sin(t)] + 1234.5678
+    ext = np.insert(ext, 10, ext[10], axis=0)
+    g = shapely.make_valid(shapely.Polygon(ext)).buffer(0).difference(shapely.box(1200, 1200, 1300, 1260))
+    g = shapely.union(g, shapely.Point(3000.1, 7.3).buffer(17.0, quad_segs=16))
+    assert Gm._vec_ok()
+    new = Gm.sample_boundary(g)
+    for poly in getattr(g, "geoms", [g]):
+        for r in (poly.exterior, *poly.interiors):
+            s = np.linspace(0, r.length, max(int(np.ceil(r.length / 0.25)), 4), endpoint=False)
+            assert np.array_equal(Gm._ring_samples_vec(r, s), Gm._ring_samples_geos(r, s))
+    old = Gm._VEC_OK[0]
+    try:
+        Gm._VEC_OK[0] = False
+        assert np.array_equal(Gm.sample_boundary(g), new)
+    finally:
+        Gm._VEC_OK[0] = old
+
+
+def test_overlap_worker_gets_edge_table():
+    """The embedding worker runs with the caller's edge storage (the array table), so its row packs as fast as the
+    sequential one."""
+    from squadds.ml.capacitance._core import overlap as OV
+    from squadds.ml.capacitance._core._tlsq.uge import blocks as B
+
+    st = OV._settings()
+    assert st["EDGE_TABLE"] == B.EDGE_TABLE
+    old = dict(B.EDGE_TABLE)
+    try:
+        OV._apply(2, {**st, "EDGE_TABLE": {"on": not old["on"]}})
+        assert B.EDGE_TABLE["on"] is (not old["on"])
+    finally:
+        B.EDGE_TABLE.update(old)

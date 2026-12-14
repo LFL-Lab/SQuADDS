@@ -78,14 +78,63 @@ def load_conductors(gds_path) -> Conductors:
     return Conductors(N, S, G, pocket, gap, chip, pads)
 
 
+def _ring_samples_geos(r, s):
+    return shapely.get_coordinates(shapely.line_interpolate_point(r, s))
+
+
+def _ring_samples_vec(r, s):
+    """GEOS's interpolation along the ring (segment lengths, running sum, the segment with cum <= s < cum + length, then
+    p0 + f (p1 - p0)) for all distances at once: O(samples + vertices) where line_interpolate_point is O(samples x vertices)."""
+    C = shapely.get_coordinates(r)
+    d = np.diff(C, axis=0)
+    sl = np.sqrt(d[:, 0] * d[:, 0] + d[:, 1] * d[:, 1])
+    if not len(sl) or not (sl > 0).any():
+        return _ring_samples_geos(r, s)
+    cum = np.r_[0.0, np.cumsum(sl)]
+    k = np.minimum(np.searchsorted(cum, s, side="right") - 1, len(sl) - 1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        f = np.where(sl[k] > 0, (s - cum[k]) / sl[k], 0.0)
+    return np.c_[C[k, 0] + f * d[k, 0], C[k, 1] + f * d[k, 1]]
+
+
+_VEC_OK: list = []
+
+
+def _vec_ok() -> bool:
+    """The vectorised sampler is used only if it reproduces this machine's GEOS bit for bit on a probe (curved rings with
+    holes, collinear and repeated vertices); otherwise line_interpolate_point as before."""
+    if not _VEC_OK:
+        rng = np.random.default_rng(7)
+        ok = True
+        try:  # small rings (GEOS's own sampling is quadratic) at chip-scale coordinates: curved, Manhattan, holes, repeats
+            for k in range(12):
+                t = np.sort(rng.random(60)) * 2 * np.pi
+                ext = np.c_[np.cos(t), np.sin(t)] * (20 + 10 * rng.random(60))[:, None] + rng.random(2) * 10.0 ** (k % 5)
+                ext = np.insert(ext, 3, ext[3], axis=0)
+                g = shapely.make_valid(shapely.Polygon(ext)).buffer(0.3 * (k + 1), quad_segs=8)
+                g = g.difference(shapely.Point(ext.mean(0)).buffer(4 + 0.5 * k))
+                x0, y0 = rng.random(2) * 10.0 ** (k % 5) + 0.123456789
+                g = shapely.union(g, shapely.box(x0, y0, x0 + 37.31 + k, y0 + 12.7))
+                for poly in getattr(g, "geoms", [g]):
+                    for r in (poly.exterior, *poly.interiors):
+                        n = max(int(np.ceil(r.length / BOUNDARY_STEP_UM)), 4)
+                        s = np.linspace(0, r.length, n, endpoint=False)
+                        ok &= np.array_equal(_ring_samples_vec(r, s), _ring_samples_geos(r, s))
+        except Exception:  # noqa: BLE001
+            ok = False
+        _VEC_OK.append(bool(ok))
+    return _VEC_OK[0]
+
+
 def sample_boundary(geom, step: float = BOUNDARY_STEP_UM) -> np.ndarray:
     rings = []
     for poly in getattr(geom, "geoms", [geom]):
         rings += [poly.exterior, *poly.interiors]
+    one = _ring_samples_vec if _vec_ok() else _ring_samples_geos
     pts = []
     for r in rings:
         n = max(int(np.ceil(r.length / step)), 4)
-        pts.append(shapely.get_coordinates(shapely.line_interpolate_point(r, np.linspace(0, r.length, n, endpoint=False))))
+        pts.append(one(r, np.linspace(0, r.length, n, endpoint=False)))
     return np.concatenate(pts)
 
 
