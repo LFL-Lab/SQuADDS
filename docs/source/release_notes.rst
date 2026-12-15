@@ -38,8 +38,8 @@ Release Notes
 - Large layouts spend less time outside the solves, with the same answers bit for bit. The boundary of every conductor
   is sampled in one pass per ring instead of one GEOS call per point (checked against GEOS at first use; GEOS itself if
   they differ), the embedding that runs during the solves returns the array edge table (the networks' inputs no longer
-  take 13 s to pack on the chip), the GPU solver keeps its device memory between windows instead of freeing it after
-  each one, and it meshes on at most 24 workers (``TLSQ_PRIOR_WORKERS`` still sets the count): every fork of the process
+  take 13 s to pack on the chip), the GPU solver keeps its device memory between the windows of a large layout instead
+  of freeing it after each one (batch workers and small layouts still free it, so processes sharing a GPU find room), and it meshes on at most 24 workers (``TLSQ_PRIOR_WORKERS`` still sets the count): every fork of the process
   costs time, and 24 keep the GPU busy. On the chip, run back to back in the same job, this took the GH200 from 59-65 s
   to 34 s and the laptop from 95-97 s to 86-89 s.
 - With more than 64 threads (a 72-core GH200 node), the prior could segfault in its first seconds (about 1 process in
