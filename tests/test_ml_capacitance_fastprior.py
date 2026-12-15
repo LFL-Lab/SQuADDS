@@ -1029,7 +1029,10 @@ def test_blas_safe_threads(monkeypatch):
     from squadds.ml.capacitance._core import fastprior_pkg as fp
 
     cfg = {
-        "/scipy.so": ("scipy_openblas_get_config", b"OpenBLAS 0.3.31.dev DYNAMIC_ARCH NO_AFFINITY neoversev2 MAX_THREADS=64"),
+        "/scipy.so": (
+            "scipy_openblas_get_config",
+            b"OpenBLAS 0.3.31.dev DYNAMIC_ARCH NO_AFFINITY neoversev2 MAX_THREADS=64",
+        ),
         "/numpy.so": ("scipy_openblas_get_config64_", b"OpenBLAS 0.3.34 USE64BITINT DYNAMIC_ARCH MAX_THREADS=128"),
         "/old.so": ("openblas_get_config", b"OpenBLAS 0.3.10 NO_AFFINITY"),
     }
