@@ -1157,8 +1157,9 @@ def test_gpu_off_rest_on_workers(stack, monkeypatch):
 
 
 def test_gunlock_keeps_small_device_cache(fake_cuda, monkeypatch):
-    """The lock is released after every window; the device cache is freed only above an eighth of the device, after a CUDA
-    error (force) and at the end of a level."""
+    """The lock is released after every window. During a level on the meshing pool the device cache is freed only above an
+    eighth of the device, after a CUDA error (force) and at the end of the level; without a pool run (batch workers, small
+    layouts) it is freed after every window."""
     import types
 
     from squadds.ml.capacitance._core import fastprior_pkg as fp
@@ -1170,11 +1171,17 @@ def test_gunlock_keeps_small_device_cache(fake_cuda, monkeypatch):
     cuda.is_initialized = lambda: True
     fake_cuda["torch"].device = lambda d: d
     monkeypatch.setitem(fp.FAST, "dev", "cuda:0")
+    monkeypatch.setitem(fp._RUN, "ex", object())
     for res, force, freed in ((1 << 30, False, 0), (total // 4, False, 1), (1 << 30, True, 1)):
         reserved[0], fake_cuda["empty"] = res, 0
         fp._GPU["held"] = True
         fp._gunlock(force=force)
         assert fake_cuda["empty"] == freed and not fp._GPU["held"]
+    monkeypatch.delitem(fp._RUN, "ex")
+    reserved[0], fake_cuda["empty"] = 1 << 30, 0
+    fp._GPU["held"] = True
+    fp._gunlock()
+    assert fake_cuda["empty"] == 1 and not fp._GPU["held"]
     fake_cuda["empty"] = 0
     fp._gempty()
     assert fake_cuda["empty"] == 1

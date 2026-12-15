@@ -1924,9 +1924,10 @@ def _gempty():
 
 
 def _gunlock(force=False):
-    """Let the next window in. This process's cached device memory is freed only when it holds more than an eighth of the
-    device (after a large window): the next windows of this process reuse the cache and other processes still find room
-    (an empty_cache per window cost 4.7 s of the 100-qubit chip on the GH200)."""
+    """Let the next window in. While this process runs a level on its meshing pool (large layouts), its cached device memory
+    is kept between windows unless it holds more than an eighth of the device, and freed at the level's end (an empty_cache
+    per window cost 4.7 s of the 100-qubit chip on the GH200). Otherwise (batch workers, small layouts) it is freed after
+    every window, so a process sharing the GPU never finds less room because of another one's idle cache."""
     if not _GPU["held"]:
         return
     import fcntl
@@ -1934,7 +1935,8 @@ def _gunlock(force=False):
         import torch
         try:
             dev = torch.device(FAST["dev"])
-            keep = not force and torch.cuda.memory_reserved(dev) <= torch.cuda.get_device_properties(dev).total_memory // 8
+            keep = (not force and bool(_RUN.get("ex"))
+                    and torch.cuda.memory_reserved(dev) <= torch.cuda.get_device_properties(dev).total_memory // 8)
         except Exception:  # noqa: BLE001
             keep = False
         if not keep:
