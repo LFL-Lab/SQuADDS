@@ -231,7 +231,8 @@ def set_prior_stack(pr: dict, threads: int = 2) -> None:
     unapproved = [p for p in patches if p in VALUE_CHANGING and not pr.get("value_changing_approved")]
     if unapproved:
         raise ValueError(f"value-changing prior patches {unapproved} need prior.value_changing_approved in the registry")
-    key = (tuple(patches), mode, int(threads))
+    from .fastprior_pkg import fast_arm
+    key = (tuple(patches), mode, int(threads), fast_arm() if mode else None, os.environ.get("TLSQ_PRIOR_WORKERS"))
     if key == _STATE.get("stack"):
         return
     _teardown()
@@ -416,17 +417,19 @@ def predict_scene(P: I.Predictor, sc: Scene, alpha=None, local_gap=None, stack=N
             if local_gap and levelpar.enabled(sc, lvls, P.threads):  # the levels concurrently (spawned workers, same stack and statements)
                 priors.update(levelpar.solve(sc, lvls, P.threads, alpha, (eps_r, t_um))[0])
                 lvls = []
-            for p in lvls:
-                if local_gap:
-                    from ._tlsq.embed.fastprior_loc import micro_mom_loc
-                    with proxy.substrate("slab_open", t_um), _quiet_mixed_cast():
-                        mat, _, _ = micro_mom_loc(sc.conductors[0].geom, [c.geom for c in sc.conductors[1:]], eps_r=eps_r, ppg=p)
-                    priors[p] = -mat
-                else:
-                    if stack is not None and not on_training_stack(eps_r, t_um):
-                        raise ValueError("the off-stack prior needs the local-gap prior method")
-                    priors[p] = -I.CapacitanceMoM(max_cells=10**9, mesh="lite", cells_per_gap=p,
-                                                  substrate="slab_open").compute(sc, list(row["edges"]))["matrix"]
+            from .fastprior_pkg import levels as _want
+            with _want(lvls if local_gap else ()):  # one request: the window pool may prefetch the later levels
+                for p in lvls:
+                    if local_gap:
+                        from ._tlsq.embed.fastprior_loc import micro_mom_loc
+                        with proxy.substrate("slab_open", t_um), _quiet_mixed_cast():
+                            mat, _, _ = micro_mom_loc(sc.conductors[0].geom, [c.geom for c in sc.conductors[1:]], eps_r=eps_r, ppg=p)
+                        priors[p] = -mat
+                    else:
+                        if stack is not None and not on_training_stack(eps_r, t_um):
+                            raise ValueError("the off-stack prior needs the local-gap prior method")
+                        priors[p] = -I.CapacitanceMoM(max_cells=10**9, mesh="lite", cells_per_gap=p,
+                                                      substrate="slab_open").compute(sc, list(row["edges"]))["matrix"]
         finally:
             fastprior.ALPHA_GAP_SHARE = old
     t3 = time.perf_counter()

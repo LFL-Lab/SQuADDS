@@ -27,6 +27,9 @@ def enabled(sc, levels, threads: int = 2) -> bool:
     n = len(sc.conductors)  # measured (Mac, 18 threads): a gain at N = 67 (18.1 -> 11.9 s with spawned windows), a loss from
     # N = 277 on (69 -> 75 s; grid_full 194 -> 238 s) where the spawned windows already fill the cores
     # Linux x86, 16 CPUs (forked windows): 5q 15.1 -> 12.0 s, 9q 76.0 -> 46.6 s, 1q 7.8 -> 10.3 s (spawn cost); never below 8 threads
+    from . import fastprior_pkg
+    if fastprior_pkg.STATE.get("fast") == "g60LU":  # GH200, 32 CPUs: one process sharing the GPU is faster (lat5q 8.5 -> 5.9 s,
+        return False  # lat9q 12.8 -> 8.0 s, k2 9.4 -> 7.0 s); level workers would each start CUDA and queue on the device
     mid = int(os.environ.get("TLSQ_LEVEL_MIN_N", "30")) <= n <= int(os.environ.get("TLSQ_LEVEL_MAX_N", "150"))
     return mid and (sys.platform == "darwin" or int(threads) >= int(os.environ.get("TLSQ_LEVEL_MIN_THREADS", "8")))
 
@@ -34,6 +37,7 @@ def enabled(sc, levels, threads: int = 2) -> bool:
 def _init(paths, impl, pr, threads):
     for k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMBA_NUM_THREADS", "TLSQ_NUM_THREADS"):
         os.environ[k] = str(threads)
+    os.environ["TLSQ_PRIOR_WORKERS"] = "1"  # the levels already run side by side: no window pool inside a level worker
     for p in reversed(paths):
         if p not in sys.path:
             sys.path.insert(0, p)
@@ -70,7 +74,7 @@ def solve_one(sc, p, threads, alpha, stack=None):
 
 def _executor(n, threads):
     from . import api as A
-    key = (n, threads, A._STATE["prior_impl"], repr(A._STATE["pr"]))
+    key = (n, threads, A._STATE["prior_impl"], repr(A._STATE["pr"]), A._STATE["stack"])
     if _EX.get("key") != key:
         if _EX.get("ex") is not None:
             _EX["ex"].shutdown(wait=False, cancel_futures=True)
