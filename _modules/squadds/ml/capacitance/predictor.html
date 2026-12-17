@@ -7,7 +7,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>squadds.ml.capacitance.predictor &#8212; SQuADDS v0.5.3</title>
+    <title>squadds.ml.capacitance.predictor &#8212; SQuADDS v0.5.4</title>
   
   
   
@@ -43,7 +43,7 @@
   <link rel="preload" as="script" href="../../../../_static/scripts/bootstrap.js?digest=8878045cc6db502f8baf" />
 <link rel="preload" as="script" href="../../../../_static/scripts/pydata-sphinx-theme.js?digest=8878045cc6db502f8baf" />
 
-    <script src="../../../../_static/documentation_options.js?v=2a2fe768"></script>
+    <script src="../../../../_static/documentation_options.js?v=e1a677a5"></script>
     <script src="../../../../_static/doctools.js?v=9bcbadda"></script>
     <script src="../../../../_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="../../../../_static/thebelab-helper.js"></script>
@@ -146,7 +146,7 @@
     <p class="title logo__title">SQuADDS</p>
   
 </a>
-<span class="paper-version" title="SQuADDS 0.5.3">0.5.3</span></div>
+<span class="paper-version" title="SQuADDS 0.5.4">0.5.4</span></div>
     
   </div>
   
@@ -555,6 +555,7 @@
             <span class="s2">&quot;mode&quot;</span><span class="p">:</span> <span class="n">A</span><span class="o">.</span><span class="n">_STATE</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">&quot;mode&quot;</span><span class="p">)</span> <span class="ow">or</span> <span class="s2">&quot;frozen&quot;</span><span class="p">,</span>
             <span class="s2">&quot;alpha&quot;</span><span class="p">:</span> <span class="n">PA</span><span class="o">.</span><span class="n">ALPHA</span><span class="p">,</span>
             <span class="s2">&quot;method&quot;</span><span class="p">:</span> <span class="s2">&quot;local_gap micro-MoM (slab)&quot;</span><span class="p">,</span>
+            <span class="s2">&quot;solver&quot;</span><span class="p">:</span> <span class="n">PA</span><span class="o">.</span><span class="n">_solver</span><span class="p">(),</span>
         <span class="p">},</span>
         <span class="n">st</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">&quot;version&quot;</span><span class="p">),</span>
     <span class="p">)</span>
@@ -814,6 +815,7 @@
 <span class="k">def</span><span class="w"> </span><span class="nf">_worker_init</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">threads</span><span class="p">):</span>
     <span class="n">RT</span><span class="o">.</span><span class="n">_USER_ENV</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="n">TLSQ_WINDOW_PROCS</span><span class="o">=</span><span class="s2">&quot;0&quot;</span><span class="p">,</span> <span class="n">TLSQ_LEVEL_PROCS</span><span class="o">=</span><span class="s2">&quot;0&quot;</span><span class="p">)</span>  <span class="c1"># one process per layout: no nested worker pools</span>
     <span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="n">RT</span><span class="o">.</span><span class="n">_USER_ENV</span><span class="p">)</span>
+    <span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="p">[</span><span class="s2">&quot;TLSQ_PRIOR_WORKERS&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="s2">&quot;1&quot;</span>  <span class="c1"># nor the fast solver&#39;s window pool</span>
     <span class="n">_WORKER</span><span class="p">[</span><span class="s2">&quot;p&quot;</span><span class="p">]</span> <span class="o">=</span> <span class="n">CapacitancePredictor</span><span class="p">(</span><span class="n">model</span><span class="p">,</span> <span class="n">threads</span><span class="o">=</span><span class="n">threads</span><span class="p">)</span>
 
 
