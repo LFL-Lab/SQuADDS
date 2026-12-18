@@ -146,7 +146,8 @@ class ScalingInterpolator(Interpolator):
         print(f"resonator scaling: {res_scaling}")
         print("=" * 50)
 
-        updated_coupling_length = closest_coupler_length * kappa_scaling
+        # kappa ~ L_coup^2 * f_r^3, and the resonator length above moves f_r to the target
+        updated_coupling_length = closest_coupler_length * kappa_scaling * res_scaling**1.5
         # round updated_coupling_length to nearest integer
         updated_coupling_length = round(updated_coupling_length)
 
