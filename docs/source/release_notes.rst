@@ -1,6 +1,17 @@
 Release Notes
 =============
 
+0.5.5 (2026-12-17)
+------------------
+
+- ``ScalingInterpolator`` scales the coupler with the resonator frequency as well as kappa. kappa goes as
+  L_coup^2 f_r^3, and the interpolator moves f_r to the target by rescaling the resonator line, so the coupler length
+  is now also multiplied by ``(f_closest / f_target) ** 1.5`` (``coupling_length`` of a quarter-wave CLT,
+  ``finger_length`` of a half-wave NCap). Nothing changes when the closest design already sits at the target f_r.
+  On target 4 of the SQuADDS paper, the one far from any stored design, the coupler goes from 345 um to 303 um and
+  the simulated kappa from 199.9 kHz to 157.8 kHz against a target of 153.1 kHz (+30.6 % to +3.1 %; HFSS eigenmode,
+  same setup for both).
+
 0.5.4 (2026-12-12)
 ------------------
 
